@@ -1,0 +1,166 @@
+// б.space code — настольное приложение (Electron) вокруг нашей веб-IDE.
+// Бренд (название, сайт, значок, разрешённые адреса) — brand.json рядом с этим файлом (кладёт scripts/build.js
+// из brands/<id>.json); в разработке — переменная BRAND (bspace по умолчанию).
+// Безопасность: страница сайта не получает доступа к Node (contextIsolation, sandbox); всё, что приложению
+// позволено делать на ПК, — только через preload.js (window.bcode) и проверки здесь.
+'use strict';
+
+const { app, BrowserWindow, Menu, shell, session, ipcMain, dialog, nativeTheme } = require('electron');
+const fs = require('fs');
+const path = require('path');
+
+function loadBrand() {
+  const built = path.join(__dirname, 'brand.json');
+  if (fs.existsSync(built)) return JSON.parse(fs.readFileSync(built, 'utf8'));
+  const id = process.env.BRAND || 'bspace';
+  return JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'brands', `${id}.json`), 'utf8'));
+}
+
+const brand = loadBrand();
+const SITE = process.env.BCODE_SITE || brand.site;          // для проверки на копии сайта: BCODE_SITE=http://127.0.0.1:8011
+const SITE_ORIGIN = new URL(SITE).origin;
+const STATE_FILE = () => path.join(app.getPath('userData'), 'window-state.json');
+
+app.setName(brand.productName);
+if (process.platform === 'win32') app.setAppUserModelId(brand.appId);
+
+// Одна копия приложения: второй запуск (или ссылка bspace://…) отдаётся уже открытому окну
+if (!app.requestSingleInstanceLock()) {
+  app.quit();
+} else {
+  app.on('second-instance', (_event, argv) => {
+    const win = BrowserWindow.getAllWindows()[0];
+    if (win) {
+      if (win.isMinimized()) win.restore();
+      win.focus();
+      const link = argv.find(a => a.startsWith(`${brand.protocol}://`));
+      if (link) openDeepLink(win, link);
+    }
+  });
+}
+app.setAsDefaultProtocolClient(brand.protocol);
+
+function hostAllowed(url) {
+  try {
+    const u = new URL(url);
+    if (u.origin === SITE_ORIGIN) return true;
+    if (u.protocol !== 'https:') return false;
+    return (brand.allowInApp || []).some(h => u.hostname === h || u.hostname.endsWith('.' + h));
+  } catch (e) {
+    return false;
+  }
+}
+
+// bspace://open/ide/12 → https://сайт/ide/12 (только пути нашего сайта)
+function openDeepLink(win, link) {
+  try {
+    const u = new URL(link);
+    const p = (u.host ? '/' + u.host : '') + u.pathname;
+    const target = new URL(p.replace(/^\/open/, '') || brand.start, SITE);
+    if (target.origin === SITE_ORIGIN) win.loadURL(target.toString());
+  } catch (e) { /* неверная ссылка — молчим */ }
+}
+
+function readState() {
+  try { return JSON.parse(fs.readFileSync(STATE_FILE(), 'utf8')); } catch (e) { return {}; }
+}
+
+function saveState(win) {
+  try {
+    const b = win.getNormalBounds();
+    fs.writeFileSync(STATE_FILE(), JSON.stringify({ ...b, maximized: win.isMaximized() }));
+  } catch (e) { /* не страшно */ }
+}
+
+function createWindow() {
+  const st = readState();
+  const win = new BrowserWindow({
+    width: st.width || 1400, height: st.height || 900, x: st.x, y: st.y, minWidth: 760, minHeight: 500,
+    title: brand.productName, backgroundColor: brand.background, show: false,
+    icon: path.join(__dirname, 'icon.png'),
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'preload.js'),
+      partition: `persist:${brand.id}`,       // вход на сайт сохраняется между запусками
+      contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false,
+    },
+  });
+  if (st.maximized) win.maximize();
+  win.once('ready-to-show', () => win.show());
+  ['resize', 'move', 'close'].forEach(ev => win.on(ev, () => saveState(win)));
+
+  const wc = win.webContents;
+  // Сайт узнаёт, что он внутри приложения (по User-Agent): «Открыть папку на компьютере» и т.п.
+  wc.setUserAgent(`${wc.getUserAgent()} bcode/${app.getVersion()} (${brand.id}; ${process.platform}; ${process.arch})`);
+
+  // Внутри приложения — только наш сайт и вход / оплата из brand.allowInApp; остальное — в обычном браузере
+  wc.on('will-navigate', (event, url) => {
+    if (!hostAllowed(url)) {
+      event.preventDefault();
+      if (/^https?:/.test(url)) shell.openExternal(url);
+    }
+  });
+  wc.setWindowOpenHandler(({ url }) => {
+    if (/^https?:/.test(url)) shell.openExternal(url);
+    return { action: 'deny' };
+  });
+  // Нет связи — своя страница с кнопкой «Повторить»
+  wc.on('did-fail-load', (_e, code, desc, url, isMain) => {
+    if (isMain && code !== -3) win.loadFile(path.join(__dirname, 'offline.html'), { query: { url: url || SITE, desc } });
+  });
+
+  const link = process.argv.find(a => a.startsWith(`${brand.protocol}://`));
+  if (link) openDeepLink(win, link);
+  else win.loadURL(new URL(brand.start, SITE).toString());
+  return win;
+}
+
+function setupSession() {
+  const ses = session.fromPartition(`persist:${brand.id}`);
+  // Разрешения страницам: буфер обмена и уведомления — только нашему сайту; камера, микрофон, геолокация и т.п. — нет
+  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
+    const ok = ['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen'].includes(permission);
+    callback(ok && (details.requestingUrl || '').startsWith(SITE_ORIGIN));
+  });
+}
+
+function setupMenu() {
+  const ru = brand.lang === 'ru';
+  const template = [
+    ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
+    { label: ru ? 'Правка' : 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
+    { label: ru ? 'Вид' : 'View', submenu: [{ role: 'reload' }, { role: 'toggleDevTools' }, { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' }] },
+    { label: ru ? 'Окно' : 'Window', submenu: [{ role: 'minimize' }, { role: 'close' }] },
+  ];
+  Menu.setApplicationMenu(Menu.buildFromTemplate(template));
+}
+
+// --- Мост для страницы (preload.js → window.bcode). Каждый вызов проверяет, что его делает НАШ сайт. ---
+function fromSite(event) {
+  try { return new URL(event.senderFrame.url).origin === SITE_ORIGIN; } catch (e) { return false; }
+}
+
+ipcMain.handle('bcode:info', (event) => fromSite(event) ? {
+  version: app.getVersion(), brand: brand.id, platform: process.platform, arch: process.arch,
+  dark: nativeTheme.shouldUseDarkColors,
+} : null);
+
+// Выбор папки на компьютере (этап 2: локальная разработка — папка передаётся мосту local-agent.js)
+ipcMain.handle('bcode:pick-folder', async (event) => {
+  if (!fromSite(event)) return null;
+  const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), { properties: ['openDirectory'] });
+  return r.canceled ? null : r.filePaths[0];
+});
+
+ipcMain.handle('bcode:open-external', (event, url) => {
+  if (fromSite(event) && /^https:\/\//.test(String(url))) shell.openExternal(String(url));
+});
+
+app.whenReady().then(() => {
+  setupSession();
+  setupMenu();
+  createWindow();
+  app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
+});
+
+app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });

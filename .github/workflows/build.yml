@@ -1,0 +1,68 @@
+# Сборка б.space code на Windows, macOS и Linux. Запуск: тег v* (например v0.1.1) — сборка + релиз с файлами;
+# вручную (Actions → build → Run workflow) — только сборка, файлы в «Artifacts».
+name: build
+
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+    inputs:
+      brand:
+        description: 'бренд (brands/<id>.json)'
+        default: 'bspace'
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: win
+          - os: macos-latest
+            target: mac
+          - os: ubuntu-latest
+            target: linux
+    runs-on: ${{ matrix.os }}
+    env:
+      BRAND: ${{ github.event.inputs.brand || 'bspace' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: node node_modules/electron/install.js
+      # Linux: для .deb и AppImage на arm64
+      - if: matrix.target == 'linux'
+        run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools
+      - name: Полный установщик / dmg / AppImage + deb
+        run: node scripts/build.js ${{ env.BRAND }} ${{ matrix.target }}
+      - name: Маленький универсальный установщик Windows (x64 + arm64)
+        if: matrix.target == 'win'
+        shell: bash
+        run: BCODE_WIN_WEB=1 node scripts/build.js ${{ env.BRAND }} win
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.BRAND }}-${{ matrix.target }}
+          path: |
+            dist/${{ env.BRAND }}/*.exe
+            dist/${{ env.BRAND }}/*.dmg
+            dist/${{ env.BRAND }}/*.AppImage
+            dist/${{ env.BRAND }}/*.deb
+            dist/${{ env.BRAND }}/*.yml
+            dist/${{ env.BRAND }}/nsis-web/*
+          if-no-files-found: ignore
+      - if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/${{ env.BRAND }}/*.exe
+            dist/${{ env.BRAND }}/*.dmg
+            dist/${{ env.BRAND }}/*.AppImage
+            dist/${{ env.BRAND }}/*.deb
+            dist/${{ env.BRAND }}/nsis-web/*

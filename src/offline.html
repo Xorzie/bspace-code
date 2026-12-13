@@ -1,0 +1,39 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>Нет связи</title>
+<style>
+  html, body { height: 100%; margin: 0; background: #0b0b0c; color: #e8e8ea; font: 15px/1.5 "Segoe UI", system-ui, sans-serif; }
+  body { display: flex; align-items: center; justify-content: center; }
+  .box { text-align: center; max-width: 420px; padding: 24px; }
+  h1 { font-size: 22px; margin: 0 0 8px; }
+  p { color: #9a9aa2; margin: 0 0 20px; }
+  small { display: block; color: #66666e; margin-top: 16px; font-size: 12px; word-break: break-all; }
+  button { background: #3b82f6; color: #fff; border: 0; border-radius: 10px; padding: 10px 22px; font: inherit; cursor: pointer; }
+</style>
+</head>
+<body>
+<div class="box">
+  <h1 id="t">Нет связи с сайтом</h1>
+  <p id="s">Проверьте интернет и попробуйте ещё раз. Приложение откроется само, когда связь появится.</p>
+  <button id="b">Повторить</button>
+  <small id="d"></small>
+</div>
+<script>
+  const q = new URLSearchParams(location.search);
+  const url = q.get('url');
+  if (!/^ru/i.test(navigator.language)) {
+    document.getElementById('t').textContent = 'No connection';
+    document.getElementById('s').textContent = 'Check your internet and try again. The app will reopen by itself once you are back online.';
+    document.getElementById('b').textContent = 'Retry';
+  }
+  document.getElementById('d').textContent = q.get('desc') || '';
+  const go = () => { if (/^https?:/.test(url)) location.href = url; };
+  document.getElementById('b').onclick = go;
+  window.addEventListener('online', go);
+  setInterval(() => { if (navigator.onLine) fetch(url, { mode: 'no-cors' }).then(go, () => {}); }, 15000);
+</script>
+</body>
+</html>

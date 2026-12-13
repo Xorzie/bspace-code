@@ -1,0 +1,19 @@
+{
+  "id": "bspace",
+  "appId": "space.bspace.code",
+  "productName": "б.space code",
+  "executableName": "bspace-code",
+  "artifactName": "bspace-code",
+  "site": "https://xn--90a.space",
+  "start": "/ide",
+  "protocol": "bspace",
+  "icon": "brands/bspace/icon.png",
+  "background": "#0b0b0c",
+  "lang": "ru",
+  "company": "б.space",
+  "allowInApp": [
+    "oauth.yandex.ru", "passport.yandex.ru", "id.vk.com", "login.vk.com",
+    "challenges.cloudflare.com",
+    "securepay.tinkoff.ru", "pay.tbank.ru", "securepay.tbank.ru", "qr.nspk.ru"
+  ]
+}
