@@ -7,6 +7,12 @@ contextBridge.exposeInMainWorld('bcode', {
   info: () => ipcRenderer.invoke('bcode:info'),
   pickFolder: () => ipcRenderer.invoke('bcode:pick-folder'),
   openExternal: (url) => ipcRenderer.invoke('bcode:open-external', url),
+  // Обновления приложения (updater.js): state() — версия, есть ли новая, %; check() — проверить с окном; auto(on)
+  updates: {
+    state: () => ipcRenderer.invoke('bcode:update-state'),
+    check: () => ipcRenderer.invoke('bcode:update-check'),
+    auto: (on) => ipcRenderer.invoke('bcode:update-auto', on),
+  },
   // Локальное автодополнение кода (модель на этом компьютере, local-complete.js)
   localComplete: {
     state: () => ipcRenderer.invoke('bcode:lc-state'),

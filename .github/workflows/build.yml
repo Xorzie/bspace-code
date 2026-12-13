@@ -65,4 +65,5 @@ jobs:
             dist/${{ env.BRAND }}/*.dmg
             dist/${{ env.BRAND }}/*.AppImage
             dist/${{ env.BRAND }}/*.deb
+            dist/${{ env.BRAND }}/latest-*.yml
             dist/${{ env.BRAND }}/nsis-web/*

@@ -138,13 +138,32 @@ function setupSession() {
   });
 }
 
+const updater = require('./updater');
+
 function setupMenu() {
   const ru = brand.lang === 'ru';
+  const u = updater.state();
+  // 13.12: обновления — «Справка» → «Проверить обновления…» и галочка «Обновлять автоматически» (updater.js)
+  const upd = [
+    { label: u.status === 'ready' ? (ru ? `Перезапустить и обновить до ${u.available}` : `Restart to update to ${u.available}`)
+        : u.status === 'downloading' ? (ru ? `Скачивается обновление… ${u.percent}%` : `Downloading update… ${u.percent}%`)
+        : (ru ? 'Проверить обновления…' : 'Check for Updates…'),
+      click: () => (u.status === 'ready' ? updater.installNow() : updater.check(true)) },
+    { label: ru ? 'Обновлять автоматически' : 'Update Automatically', type: 'checkbox', checked: u.auto, visible: u.self,
+      click: (item) => updater.setAuto(item.checked) },
+  ];
+  const help = { label: ru ? 'Справка' : 'Help', submenu: [
+    ...upd, { type: 'separator' },
+    { label: ru ? 'Страница б.space code' : 'б.space code page', click: () => shell.openExternal(new URL('/code', SITE).toString()) },
+    { label: ru ? 'О программе' : 'About', click: () => dialog.showMessageBox({ type: 'info', message: brand.productName,
+        detail: `${ru ? 'Версия' : 'Version'} ${app.getVersion()}\n${process.platform} ${process.arch}\nElectron ${process.versions.electron}`, buttons: ['OK'] }) },
+  ] };
   const template = [
     ...(process.platform === 'darwin' ? [{ role: 'appMenu' }] : []),
     { label: ru ? 'Правка' : 'Edit', submenu: [{ role: 'undo' }, { role: 'redo' }, { type: 'separator' }, { role: 'cut' }, { role: 'copy' }, { role: 'paste' }, { role: 'selectAll' }] },
     { label: ru ? 'Вид' : 'View', submenu: [{ role: 'reload' }, { role: 'toggleDevTools' }, { type: 'separator' }, { role: 'resetZoom' }, { role: 'zoomIn' }, { role: 'zoomOut' }, { type: 'separator' }, { role: 'togglefullscreen' }] },
     { label: ru ? 'Окно' : 'Window', submenu: [{ role: 'minimize' }, { role: 'close' }] },
+    help,
   ];
   Menu.setApplicationMenu(Menu.buildFromTemplate(template));
 }
@@ -185,8 +204,16 @@ ipcMain.handle('bcode:lc-remove', (event) => fromSite(event) ? localComplete.rem
 ipcMain.handle('bcode:lc-complete', (event, req) => fromSite(event) && req && typeof req === 'object'
   ? localComplete.complete(req).catch(e => ({ text: '', error: String(e.message || e) })) : { text: '' });
 
+// Обновления для IDE (пункт «Справка» → «Обновления приложения»): состояние, проверка, автообновление вкл / выкл
+ipcMain.handle('bcode:update-state', (event) => fromSite(event) ? updater.state() : null);
+ipcMain.handle('bcode:update-check', (event) => { if (fromSite(event)) updater.check(true); });
+ipcMain.handle('bcode:update-auto', (event, on) => { if (fromSite(event)) updater.setAuto(!!on); return updater.state(); });
+
+let menuTimer = null;
 app.whenReady().then(() => {
   localComplete.init(process.env.BCODE_DL_SITE || brand.site);
+  // меню перестраиваем при смене состояния обновлений (не чаще раза в секунду — проценты загрузки)
+  updater.init(brand.site, brand.lang === 'ru', () => { if (!menuTimer) menuTimer = setTimeout(() => { menuTimer = null; setupMenu(); }, 1000); });
   setupSession();
   setupMenu();
   createWindow();
