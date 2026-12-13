@@ -40,6 +40,17 @@ if (!app.requestSingleInstanceLock()) {
 }
 app.setAsDefaultProtocolClient(brand.protocol);
 
+// macOS передаёт ссылку bspace://… не в аргументах запуска, а событием open-url (и до готовности приложения тоже)
+let pendingLink = null;
+app.on('open-url', (event, link) => {
+  event.preventDefault();
+  const win = BrowserWindow.getAllWindows()[0];
+  if (!win) { pendingLink = link; return; }
+  if (win.isMinimized()) win.restore();
+  win.focus();
+  openDeepLink(win, link);
+});
+
 function hostAllowed(url) {
   try {
     const u = new URL(url);
@@ -109,7 +120,8 @@ function createWindow() {
     if (isMain && code !== -3) win.loadFile(path.join(__dirname, 'offline.html'), { query: { url: url || SITE, desc } });
   });
 
-  const link = process.argv.find(a => a.startsWith(`${brand.protocol}://`));
+  const link = pendingLink || process.argv.find(a => a.startsWith(`${brand.protocol}://`));
+  pendingLink = null;
   if (link) openDeepLink(win, link);
   else win.loadURL(new URL(brand.start, SITE).toString());
   return win;
