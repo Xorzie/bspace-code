@@ -22,6 +22,7 @@ const SITE_ORIGIN = new URL(SITE).origin;
 const STATE_FILE = () => path.join(app.getPath('userData'), 'window-state.json');
 
 app.setName(brand.productName);
+app.userAgentFallback = chromeLikeUA();          // и для всех запросов окон до setUserAgent (капча, вход Яндекса)
 if (process.platform === 'win32') app.setAppUserModelId(brand.appId);
 
 // Одна копия приложения: второй запуск (или ссылка bspace://…) отдаётся уже открытому окну
@@ -72,6 +73,14 @@ function openDeepLink(win, link) {
   } catch (e) { /* неверная ссылка — молчим */ }
 }
 
+function chromeLikeUA() {
+  const os = process.platform === 'win32' ? 'Windows NT 10.0; Win64; x64'
+    : process.platform === 'darwin' ? 'Macintosh; Intel Mac OS X 10_15_7' : 'X11; Linux x86_64';
+  const chrome = (process.versions.chrome || '140.0.0.0').split('.')[0] + '.0.0.0';     // как у Chrome: только мажорная версия
+  return `Mozilla/5.0 (${os}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${chrome} Safari/537.36 ` +
+    `bcode/${app.getVersion()} (${brand.id}; ${process.platform}; ${process.arch})`;
+}
+
 function readState() {
   try { return JSON.parse(fs.readFileSync(STATE_FILE(), 'utf8')); } catch (e) { return {}; }
 }
@@ -104,7 +113,9 @@ function createWindow() {
 
   const wc = win.webContents;
   // Сайт узнаёт, что он внутри приложения (по User-Agent): «Открыть папку на компьютере» и т.п.
-  wc.setUserAgent(`${wc.getUserAgent()} bcode/${app.getVersion()} (${brand.id}; ${process.platform}; ${process.arch})`);
+  // 13.12: из строки Electron убираем «Electron/x» и название приложения («б.space code/x» — не латиница и пробел, такой
+  // заголовок недопустим): капча Cloudflare на нём долго думала и писала «Сбой проверки». Остаётся обычный Chrome + метка
+  wc.setUserAgent(chromeLikeUA());
 
   // Внутри приложения — только наш сайт и вход / оплата из brand.allowInApp; остальное — в обычном браузере
   wc.on('will-navigate', (event, url) => {
