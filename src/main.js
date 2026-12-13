@@ -97,6 +97,8 @@ function createWindow() {
     },
   });
   if (st.maximized) win.maximize();
+  // Название окна — всегда «б.space code», а не заголовок страницы сайта (просьба Ильи 13.12)
+  win.on('page-title-updated', (e) => e.preventDefault());
   win.once('ready-to-show', () => win.show());
   ['resize', 'move', 'close'].forEach(ev => win.on(ev, () => saveState(win)));
 
@@ -168,7 +170,23 @@ ipcMain.handle('bcode:open-external', (event, url) => {
   if (fromSite(event) && /^https:\/\//.test(String(url))) shell.openExternal(String(url));
 });
 
+// Локальное автодополнение (local-complete.js): модель на компьютере человека, код никуда не уходит
+const localComplete = require('./local-complete');
+ipcMain.handle('bcode:lc-state', (event) => fromSite(event) ? localComplete.state() : null);
+ipcMain.handle('bcode:lc-install', (event, modelId) => {
+  if (!fromSite(event)) return null;
+  localComplete.install(typeof modelId === 'string' ? modelId : null).catch(() => { /* ошибка — в state().error */ });
+  return true;
+});
+ipcMain.handle('bcode:lc-cancel', (event) => { if (fromSite(event)) localComplete.cancel(); });
+ipcMain.handle('bcode:lc-set', (event, o) => fromSite(event) && o && typeof o === 'object'
+  ? localComplete.setOptions({ enabled: o.enabled, model: typeof o.model === 'string' ? o.model : undefined }) : null);
+ipcMain.handle('bcode:lc-remove', (event) => fromSite(event) ? localComplete.remove() : null);
+ipcMain.handle('bcode:lc-complete', (event, req) => fromSite(event) && req && typeof req === 'object'
+  ? localComplete.complete(req).catch(e => ({ text: '', error: String(e.message || e) })) : { text: '' });
+
 app.whenReady().then(() => {
+  localComplete.init(process.env.BCODE_DL_SITE || brand.site);
   setupSession();
   setupMenu();
   createWindow();
