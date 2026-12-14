@@ -74,6 +74,8 @@ const config = {
   mac: {
     target: [{ target: 'dmg', arch: ['universal'] }],
     category: 'public.app-category.developer-tools',
+    // В обе половины universal попадают ОБА готовых pty.node (darwin-x64 и darwin-arm64) — одинаковые файлы, берём из x64
+    x64ArchFiles: '**/node_modules/@lydell/node-pty-darwin-*/**',
     artifactName: `${brand.artifactName}-\${version}-mac.\${ext}`,
   },
   linux: {
