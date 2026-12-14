@@ -1,7 +1,7 @@
 {
   "name": "bcode",
   "productName": "б.space code",
-  "version": "0.1.4",
+  "version": "0.1.5",
   "description": "б.space code — настольное приложение онлайн-IDE с ИИ-агентами",
   "main": "src/main.js",
   "private": true,
@@ -16,6 +16,7 @@
     "electron-builder": "^26.18.0"
   },
   "dependencies": {
+    "@lydell/node-pty": "1.2.0-beta.18",
     "electron-updater": "^6.8.11"
   }
 }

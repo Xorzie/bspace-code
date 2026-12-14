@@ -45,6 +45,8 @@ const config = {
   protocols: [{ name: brand.productName, schemes: [brand.protocol] }],
   extraMetadata: { name: brand.executableName, productName: brand.productName, main: 'src/main.js' },
   asar: true,
+  // терминал «Моего компьютера»: нативный pty.node и conpty (Windows) должны лежать файлами, не внутри asar
+  asarUnpack: ['node_modules/@lydell/**'],
   // По умолчанию только x64 (Windows 10–11 на обычных ПК и ноутбуках): ~120 МБ. BCODE_WIN_ARCH=x64,arm64 — один
   // установщик на обе архитектуры (~240 МБ, сам ставит нужную). Потом — «nsis-web»: маленький установщик качает свою.
   // BCODE_WIN_WEB=1 — «nsis-web»: крошечный установщик (~1–2 МБ) сам определяет x64 / arm64 и докачивает свою версию

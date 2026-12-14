@@ -233,6 +233,25 @@ ipcMain.handle('bcode:open-external', (event, url) => {
   if (fromSite(event) && /^https:\/\//.test(String(url))) shell.openExternal(String(url));
 });
 
+// «Мой компьютер» — локальная разработка (local-agent.js): приложение — «сервер» для IDE сайта в выбранной папке
+const localAgent = require('./local-agent');
+ipcMain.handle('bcode:la-state', (event) => fromSite(event) ? localAgent.state() : null);
+// Выбрать папку проекта (диалог системы). sid — сменить папку уже подключённого компьютера.
+ipcMain.handle('bcode:la-pick', async (event, sid) => {
+  if (!fromSite(event)) return null;
+  const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), {
+    properties: ['openDirectory', 'createDirectory'], title: brand.lang === 'ru' ? 'Папка проекта' : 'Project folder' });
+  if (r.canceled || !r.filePaths[0]) return null;
+  if (sid) return localAgent.setFolder(sid, r.filePaths[0]) ? { folder: path.basename(r.filePaths[0]), path: r.filePaths[0] } : null;
+  return { folder: path.basename(r.filePaths[0]), path: r.filePaths[0] };
+});
+ipcMain.handle('bcode:la-add', (event, o) => fromSite(event) && o && typeof o === 'object' ? localAgent.add({
+  sid: o.sid, token: String(o.token || ''), folder: String(o.folder || ''),
+  // адрес веб-сокета — только нашего сайта (страница не может направить ключ на чужой сервер)
+  wsUrl: (() => { try { const u = new URL(String(o.wsUrl)); return u.host === new URL(SITE).host ? u.toString() : ''; } catch (e) { return ''; } })(),
+}) : false);
+ipcMain.handle('bcode:la-remove', (event, sid) => fromSite(event) ? localAgent.remove(sid) : false);
+
 // Локальное автодополнение (local-complete.js): модель на компьютере человека, код никуда не уходит
 const localComplete = require('./local-complete');
 ipcMain.handle('bcode:lc-state', (event) => fromSite(event) ? localComplete.state() : null);
@@ -256,6 +275,10 @@ ipcMain.handle('bcode:update-auto', (event, on) => { if (fromSite(event)) update
 let menuTimer = null;
 app.whenReady().then(() => {
   localComplete.init(process.env.BCODE_DL_SITE || brand.site);
+  // состояние «Моего компьютера» меняется (подключился / отключился) — сообщаем открытым окнам сайта
+  localAgent.init(app.getVersion(), () => {
+    for (const w of BrowserWindow.getAllWindows()) { try { w.webContents.send('bcode:la-changed'); } catch (e) { /* закрыто */ } }
+  });
   // меню перестраиваем при смене состояния обновлений (не чаще раза в секунду — проценты загрузки)
   updater.init(brand.site, brand.lang === 'ru', () => { if (!menuTimer) menuTimer = setTimeout(() => { menuTimer = null; setupMenu(); }, 1000); });
   setupSession();
@@ -265,3 +288,4 @@ app.whenReady().then(() => {
 });
 
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
+app.on('before-quit', () => { try { localAgent.shutdown(); } catch (e) { /* уже */ } });

@@ -15,6 +15,14 @@ contextBridge.exposeInMainWorld('bcode', {
     check: () => ipcRenderer.invoke('bcode:update-check'),
     auto: (on) => ipcRenderer.invoke('bcode:update-auto', on),
   },
+  // «Мой компьютер» — локальная разработка (local-agent.js): IDE сайта работает с папкой на этом компьютере
+  localAgent: {
+    state: () => ipcRenderer.invoke('bcode:la-state'),
+    pickFolder: (sid) => ipcRenderer.invoke('bcode:la-pick', sid || null),
+    add: (o) => ipcRenderer.invoke('bcode:la-add', o),
+    remove: (sid) => ipcRenderer.invoke('bcode:la-remove', sid),
+    onChange: (cb) => { if (typeof cb === 'function') ipcRenderer.on('bcode:la-changed', () => cb()); },
+  },
   // Локальное автодополнение кода (модель на этом компьютере, local-complete.js)
   localComplete: {
     state: () => ipcRenderer.invoke('bcode:lc-state'),

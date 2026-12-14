@@ -1,0 +1,425 @@
+// «Мой компьютер» — локальная разработка (14.12). Приложение работает «сервером» для IDE сайта: само подключается к
+// сайту веб-сокетом (/api/ide/local/ws), сайт присылает операции {id, op, ...}, приложение отвечает {id, ok, ...}.
+// Сервер — backend/local_dev.py. Платная часть (подписка, IDE, ИИ-агент, ключи ИИ) — только на сервере: без него
+// приложение ничего не умеет, а сервер пускает компьютер только при действующей подписке.
+//
+// Безопасность:
+// - всё — только внутри папки, которую человек выбрал сам (диалог системы): путь «/…» от сайта → папка + путь,
+//   проверка и по тексту пути, и по realpath (символьные ссылки наружу не пускаем);
+// - ключ компьютера хранится зашифрованным средствами системы (safeStorage), сайту в браузере не отдаётся;
+// - команды — в POSIX-оболочке (Linux / macOS — оболочка человека, Windows — bash из Git для Windows) в этой папке.
+'use strict';
+
+const { app, safeStorage } = require('electron');
+const fs = require('fs');
+const fsp = fs.promises;
+const path = require('path');
+const os = require('os');
+const crypto = require('crypto');
+const { spawn, execFileSync } = require('child_process');
+
+let pty = null;
+try { pty = require('@lydell/node-pty'); } catch (e) { pty = null; }      // нет готового модуля под процессор — без терминала
+
+const WIN = process.platform === 'win32';
+const MAX_OUT = 2 * 1024 * 1024;
+const MAX_LIST = 3000;
+const cfgFile = () => path.join(app.getPath('userData'), 'local-agent.json');
+
+let cfg = { device: null, machines: {} };      // machines[sid] = { token | tokenEnc, folder, wsUrl, name }
+let VERSION = '';
+let onChange = () => {};
+const conns = {};                              // sid → { ws, state, error, timer, ping, terms: Map }
+
+// ---------------------------------------------------------------- настройки
+function load() {
+  try { Object.assign(cfg, JSON.parse(fs.readFileSync(cfgFile(), 'utf8'))); } catch (e) { /* первый запуск */ }
+  if (!cfg.device) { cfg.device = crypto.randomBytes(24).toString('base64url'); save(); }
+}
+function save() {
+  try {
+    fs.mkdirSync(path.dirname(cfgFile()), { recursive: true });
+    fs.writeFileSync(cfgFile(), JSON.stringify(cfg), { mode: 0o600 });
+  } catch (e) { /* не страшно */ }
+}
+function setToken(m, token) {
+  if (safeStorage.isEncryptionAvailable()) { m.tokenEnc = safeStorage.encryptString(token).toString('base64'); delete m.token; }
+  else { m.token = token; delete m.tokenEnc; }
+}
+function getToken(m) {
+  try { return m.tokenEnc ? safeStorage.decryptString(Buffer.from(m.tokenEnc, 'base64')) : (m.token || ''); } catch (e) { return ''; }
+}
+
+// ---------------------------------------------------------------- оболочки
+let bashPath;
+function findBash() {
+  if (bashPath !== undefined) return bashPath;
+  bashPath = null;
+  if (!WIN) {
+    bashPath = fs.existsSync('/bin/bash') ? '/bin/bash' : '/bin/sh';
+    return bashPath;
+  }
+  const cands = [];
+  for (const base of [process.env.ProgramFiles, process.env['ProgramFiles(x86)'], process.env.LOCALAPPDATA && path.join(process.env.LOCALAPPDATA, 'Programs')]) {
+    if (base) cands.push(path.join(base, 'Git', 'bin', 'bash.exe'));
+  }
+  try {
+    const git = execFileSync('where.exe', ['git'], { encoding: 'utf8', windowsHide: true }).split(/\r?\n/)[0].trim();
+    if (git) cands.push(path.join(path.dirname(path.dirname(git)), 'bin', 'bash.exe'));
+  } catch (e) { /* git не найден */ }
+  bashPath = cands.find(p => { try { return fs.existsSync(p); } catch (e) { return false; } }) || null;
+  return bashPath;
+}
+
+// Оболочка для команд агента: POSIX (наши команды — в стиле Linux)
+function cmdShell() {
+  if (WIN) return findBash();
+  const sh = process.env.SHELL || '';
+  return /\/(bash|zsh|sh)$/.test(sh) && fs.existsSync(sh) ? sh : findBash();
+}
+
+function describeShell() {
+  const s = cmdShell();
+  return s ? path.basename(s) : '';
+}
+
+function env() {
+  return { ...process.env, TERM: 'xterm-256color', CHERE_INVOKING: '1', GIT_TERMINAL_PROMPT: '0' };
+}
+
+// ---------------------------------------------------------------- пути: только внутри выбранной папки
+function fail(code, message) { const e = new Error(message); e.code = code; return e; }
+
+function same(a, b) { return WIN ? a.toLowerCase() === b.toLowerCase() : a === b; }
+function inside(root, p) {
+  const rel = path.relative(root, p);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+async function resolveIn(root, p) {
+  const raw = String(p || '/').replace(/\\/g, '/');
+  if (raw.includes('\0')) throw fail('bad', 'Некорректный путь');
+  const full = path.resolve(root, '.' + path.posix.normalize('/' + raw));
+  if (!inside(root, full)) throw fail('outside', 'Путь вне открытой папки');
+  // символьные ссылки: настоящий путь существующей части тоже должен быть внутри папки
+  const rootReal = await fsp.realpath(root);
+  let check = full;
+  for (;;) {
+    try {
+      const real = await fsp.realpath(check);
+      if (!inside(rootReal, real)) throw fail('outside', 'Ссылка ведёт за пределы открытой папки');
+      break;
+    } catch (e) {
+      if (e.code !== 'ENOENT') throw e;
+      const up = path.dirname(check);
+      if (up === check) break;
+      check = up;
+    }
+  }
+  return full;
+}
+
+function rootOf(sid) {
+  const m = cfg.machines[sid];
+  if (!m || !m.folder) throw fail('nofolder', 'В приложении не выбрана папка проекта');
+  if (!fs.existsSync(m.folder)) throw fail('nofolder', 'Папки проекта больше нет на компьютере — выберите другую');
+  return m.folder;
+}
+
+function ioErr(e) {
+  if (e && e.code === 'ENOENT') return fail('notfound', 'Файл или папка не найдены');
+  if (e && (e.code === 'EACCES' || e.code === 'EPERM')) return fail('denied', 'Нет прав на это действие на компьютере');
+  if (e && e.code === 'EEXIST') return fail('exists', 'Такой файл уже есть');
+  return e;
+}
+
+// ---------------------------------------------------------------- операции
+const ops = {
+  async list(sid, m) {
+    const dir = await resolveIn(rootOf(sid), m.path);
+    const items = await fsp.readdir(dir, { withFileTypes: true });
+    const out = [];
+    for (const d of items.slice(0, MAX_LIST)) {
+      const full = path.join(dir, d.name);
+      try {
+        const l = await fsp.lstat(full);
+        let isDir = l.isDirectory();
+        if (l.isSymbolicLink()) { try { isDir = (await fsp.stat(full)).isDirectory(); } catch (e) { /* битая ссылка */ } }
+        out.push({ name: d.name, dir: isDir, link: l.isSymbolicLink(), size: l.size, mtime: Math.floor(l.mtimeMs / 1000),
+          mode: '', exec: !WIN && !isDir && !!(l.mode & 0o111) });
+      } catch (e) { /* файл пропал во время списка */ }
+    }
+    return { entries: out, truncated: items.length > MAX_LIST };
+  },
+
+  async stat(sid, m) {
+    const st = await fsp.stat(await resolveIn(rootOf(sid), m.path));
+    return { dir: st.isDirectory(), size: st.size, mtime: Math.floor(st.mtimeMs / 1000) };
+  },
+
+  async read(sid, m) {
+    const p = await resolveIn(rootOf(sid), m.path);
+    const st = await fsp.stat(p);
+    if (st.isDirectory()) throw fail('isdir', 'Это папка');
+    if (st.size > (m.max || MAX_OUT)) return { too_big: true, size: st.size };
+    const buf = await fsp.readFile(p);
+    if (buf.subarray(0, 8192).includes(0)) return { binary: true, size: st.size };
+    try {
+      return { content: new TextDecoder('utf-8', { fatal: true }).decode(buf), mtime: Math.floor(st.mtimeMs / 1000), size: st.size };
+    } catch (e) { return { binary: true, size: st.size }; }
+  },
+
+  async write(sid, m) {
+    const p = await resolveIn(rootOf(sid), m.path);
+    if (m.mtime && !m.force) {
+      try {
+        const cur = Math.floor((await fsp.stat(p)).mtimeMs / 1000);
+        if (cur !== Math.floor(m.mtime)) throw fail('changed', 'Файл изменился на компьютере, пока вы его правили');
+      } catch (e) { if (e.code !== 'ENOENT') throw e; }
+    }
+    await fsp.writeFile(p, String(m.content || ''), 'utf8');
+    return { mtime: Math.floor((await fsp.stat(p)).mtimeMs / 1000) };
+  },
+
+  async mkdir(sid, m) { await fsp.mkdir(await resolveIn(rootOf(sid), m.path), { recursive: true }); return {}; },
+
+  async create(sid, m) { await fsp.writeFile(await resolveIn(rootOf(sid), m.path), '', { flag: 'wx' }); return {}; },
+
+  async rename(sid, m) {
+    const root = rootOf(sid);
+    const src = await resolveIn(root, m.path), dst = await resolveIn(root, m.to);
+    if (same(path.resolve(src), path.resolve(root))) throw fail('bad', 'Открытую папку переименовать нельзя');
+    if (fs.existsSync(dst) && !same(src, dst)) throw fail('exists', 'Файл с таким именем уже есть');
+    await fsp.rename(src, dst);
+    return {};
+  },
+
+  async delete(sid, m) {
+    const root = rootOf(sid);
+    const p = await resolveIn(root, m.path);
+    if (same(path.resolve(p), path.resolve(root))) throw fail('bad', 'Открытую папку удалить нельзя');
+    await fsp.rm(p, { recursive: true, force: false });
+    return {};
+  },
+
+  async write_chunk(sid, m) {
+    const p = await resolveIn(rootOf(sid), m.path);
+    const buf = Buffer.from(m.b64 || '', 'base64');
+    if (m.append) await fsp.appendFile(p, buf); else await fsp.writeFile(p, buf);
+    return {};
+  },
+
+  async read_chunk(sid, m) {
+    const p = await resolveIn(rootOf(sid), m.path);
+    const fh = await fsp.open(p, 'r');
+    try {
+      const len = Math.max(0, Math.min(Number(m.len) || 0, 1024 * 1024));
+      const buf = Buffer.alloc(len);
+      const { bytesRead } = await fh.read(buf, 0, len, Number(m.off) || 0);
+      return { b64: buf.subarray(0, bytesRead).toString('base64') };
+    } finally { await fh.close(); }
+  },
+
+  async exec(sid, m) { return runShell(rootOf(sid), String(m.cmd || ''), Number(m.timeout) || 120); },
+
+  async unzip(sid, m) {
+    const root = rootOf(sid);
+    const zip = await resolveIn(root, m.path);
+    const dir = path.dirname(zip), name = path.basename(zip);
+    // Windows 10+ и macOS: tar (bsdtar) понимает zip; Linux: unzip или python3. Пути с «..» оба отбрасывают.
+    const cmd = WIN || process.platform === 'darwin' ? `tar -xf "${name}"` : `(unzip -o -q "${name}" || python3 -m zipfile -e "${name}" .)`;
+    const r = WIN ? await runProc(process.env.ComSpec || 'cmd.exe', ['/d', '/s', '/c', cmd], dir, 300)
+      : await runProc('/bin/sh', ['-c', cmd], dir, 300);
+    await fsp.rm(zip, { force: true });
+    if (r.code !== 0) throw fail('unzip', 'Не удалось распаковать архив: ' + (r.err || r.out).slice(0, 200));
+    return {};
+  },
+
+  async term_open(sid, m, c) {
+    if (!pty) throw fail('noterm', 'Терминал на этом компьютере недоступен (нет модуля под этот процессор)');
+    const root = rootOf(sid);
+    const cwd = m.cwd && m.cwd !== '/' ? await resolveIn(root, m.cwd) : root;
+    let file, args = [];
+    const kind = String(m.kind || '');
+    if (WIN) {
+      if (kind === 'cmd') file = process.env.ComSpec || 'cmd.exe';
+      else if (kind === 'bash') { file = findBash(); args = ['--login', '-i']; if (!file) throw fail('nobash', 'Для bash на Windows установите Git для Windows (git-scm.com)'); }
+      else file = 'powershell.exe';
+    } else if (kind === 'sh') file = '/bin/sh';
+    else if (kind === 'bash') { file = findBash(); args = ['-l']; }
+    else { file = process.env.SHELL || findBash(); args = ['-l']; }
+    let runDir = cwd, runLine = '';
+    if (m.run) {
+      const f = await resolveIn(root, m.run);
+      runDir = path.dirname(f);
+      runLine = runner(path.basename(f), kind);
+    }
+    const t = pty.spawn(file, args, { name: 'xterm-256color', cols: Math.max(20, m.cols | 0), rows: Math.max(5, m.rows | 0), cwd: runDir, env: env() });
+    c.terms.set(m.tid, t);
+    t.onData(d => send(c, { op: 'term_out', tid: m.tid, d: Buffer.from(d, 'utf8').toString('base64') }));
+    t.onExit(() => { c.terms.delete(m.tid); send(c, { op: 'term_exit', tid: m.tid }); });
+    if (runLine) setTimeout(() => { try { t.write(runLine + '\r'); } catch (e) { /* закрыли */ } }, 300);
+    return {};
+  },
+};
+
+function runner(name, kind) {
+  const ext = path.extname(name).toLowerCase();
+  const q = WIN && kind !== 'bash' ? `"${name}"` : `'${name.replace(/'/g, `'\\''`)}'`;
+  const map = { '.py': WIN ? 'python' : 'python3', '.js': 'node', '.mjs': 'node', '.ts': 'npx tsx', '.sh': 'bash', '.rb': 'ruby', '.php': 'php', '.go': 'go run', '.ps1': 'powershell -File' };
+  if (map[ext]) return `${map[ext]} ${q}`;
+  return WIN ? q : `./${name}`;
+}
+
+function runProc(file, args, cwd, timeoutSec) {
+  return new Promise((resolve) => {
+    let out = '', err = '', done = false;
+    let child;
+    try { child = spawn(file, args, { cwd, env: env(), windowsHide: true }); }
+    catch (e) { resolve({ code: -1, out: '', err: String(e.message || e) }); return; }
+    const kill = () => {
+      if (WIN && child.pid) { try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }); } catch (e) { /* уже нет */ } }
+      else { try { child.kill('SIGKILL'); } catch (e) { /* уже нет */ } }
+    };
+    const timer = setTimeout(() => { err += `\n[б.space] команда остановлена: дольше ${timeoutSec} с`; kill(); }, timeoutSec * 1000);
+    child.stdout.on('data', d => { if (out.length < MAX_OUT) out += d.toString('utf8'); });
+    child.stderr.on('data', d => { if (err.length < MAX_OUT) err += d.toString('utf8'); });
+    child.on('error', e => { if (!done) { done = true; clearTimeout(timer); resolve({ code: -1, out, err: err + String(e.message || e) }); } });
+    child.on('close', code => { if (!done) { done = true; clearTimeout(timer); resolve({ code: code == null ? -1 : code, out, err }); } });
+  });
+}
+
+async function runShell(root, cmd, timeoutSec) {
+  const sh = cmdShell();
+  if (!sh) {
+    return { code: 127, out: '', err: 'Для команд на Windows нужен Git для Windows (в нём bash): https://git-scm.com/download/win — установите и перезапустите б.space code' };
+  }
+  return runProc(sh, ['-lc', cmd], root, Math.max(5, Math.min(timeoutSec, 3600)));
+}
+
+// ---------------------------------------------------------------- соединение с сайтом
+function send(c, payload) {
+  try { if (c.ws && c.ws.readyState === 1) c.ws.send(JSON.stringify(payload)); } catch (e) { /* закрыто */ }
+}
+
+function changed() { try { onChange(); } catch (e) { /* окно закрыто */ } }
+
+function killTerms(c) {
+  for (const t of c.terms.values()) { try { t.kill(); } catch (e) { /* уже нет */ } }
+  c.terms.clear();
+}
+
+async function handle(sid, c, raw) {
+  let msg;
+  try { msg = JSON.parse(raw); } catch (e) { return; }
+  if (msg.op === 'ready') { c.state = 'online'; c.error = ''; c.retry = 2000; changed(); return; }
+  if (msg.op === 'error') { c.error = String(msg.message || ''); changed(); return; }
+  if (msg.op === 'pong') return;
+  const t = c.terms.get(msg.tid);
+  if (msg.op === 'term_in') { if (t) t.write(String(msg.d || '')); return; }
+  if (msg.op === 'term_resize') { if (t) try { t.resize(Math.max(20, msg.cols | 0), Math.max(5, msg.rows | 0)); } catch (e) { /* закрыт */ } return; }
+  if (msg.op === 'term_close') { if (t) { try { t.kill(); } catch (e) { /* уже нет */ } c.terms.delete(msg.tid); } return; }
+  if (!msg.id || !ops[msg.op]) return;
+  try {
+    const res = await ops[msg.op](sid, msg, c);
+    send(c, { id: msg.id, ok: true, ...res });
+  } catch (e) {
+    const err = ioErr(e);
+    send(c, { id: msg.id, ok: false, code: err.code || '', error: String(err.message || err).slice(0, 300) });
+  }
+}
+
+function connect(sid) {
+  const m = cfg.machines[sid];
+  if (!m) return;
+  const c = conns[sid] || (conns[sid] = { state: 'offline', error: '', terms: new Map(), retry: 2000 });
+  clearTimeout(c.timer);
+  clearInterval(c.ping);
+  try { if (c.ws) c.ws.close(); } catch (e) { /* уже */ }
+  if (typeof WebSocket !== 'function') { c.state = 'error'; c.error = 'Эта версия приложения не умеет веб-сокеты'; changed(); return; }
+  let ws;
+  try { ws = new WebSocket(m.wsUrl); } catch (e) { c.state = 'offline'; c.error = String(e.message || e); schedule(sid, c); return; }
+  c.ws = ws;
+  c.state = 'connecting';
+  changed();
+  ws.onopen = () => {
+    send(c, { op: 'auth', token: getToken(m), v: VERSION, platform: process.platform, folder: path.basename(m.folder || ''), shell: describeShell() });
+    c.ping = setInterval(() => send(c, { op: 'ping' }), 25000);
+  };
+  ws.onmessage = (ev) => { handle(sid, c, typeof ev.data === 'string' ? ev.data : Buffer.from(ev.data).toString('utf8')); };
+  ws.onclose = (ev) => {
+    if (c.ws !== ws) return;               // это уже старое соединение
+    clearInterval(c.ping);
+    killTerms(c);
+    if (ev.code === 4401) { c.state = 'auth'; c.error = c.error || 'Ключ компьютера не подошёл — подключите его заново из IDE'; changed(); return; }
+    if (ev.code === 4402) { c.state = 'sub'; c.error = c.error || 'Подписка «Локальная разработка» не действует'; changed(); c.timer = setTimeout(() => connect(sid), 10 * 60 * 1000); return; }
+    c.state = 'offline';
+    changed();
+    schedule(sid, c);
+  };
+  ws.onerror = () => { /* onclose придёт следом */ };
+}
+
+function schedule(sid, c) {
+  clearTimeout(c.timer);
+  c.timer = setTimeout(() => connect(sid), c.retry);
+  c.retry = Math.min(60000, Math.round(c.retry * 1.7));
+}
+
+// ---------------------------------------------------------------- для main.js / preload
+function init(version, changedCb) {
+  VERSION = version;
+  onChange = changedCb || (() => {});
+  load();
+  for (const sid of Object.keys(cfg.machines)) connect(sid);
+}
+
+function state() {
+  const machines = Object.entries(cfg.machines).map(([sid, m]) => ({
+    sid: Number(sid), folder: m.folder, folderName: path.basename(m.folder || ''),
+    state: (conns[sid] || {}).state || 'offline', error: (conns[sid] || {}).error || '',
+  }));
+  return { device: cfg.device, hostname: os.hostname(), platform: process.platform, shell: describeShell(),
+    needGit: WIN && !findBash(), terminal: !!pty, machines };
+}
+
+// Новый компьютер (или новый ключ после переподключения): сайт выдал sid + ключ, папку человек выбрал сам
+function add({ sid, token, wsUrl, folder }) {
+  sid = String(Number(sid));
+  if (!sid || sid === 'NaN' || !token || !/^wss?:\/\//.test(String(wsUrl)) || !folder || !fs.existsSync(folder)) return false;
+  const m = cfg.machines[sid] || {};
+  Object.assign(m, { wsUrl: String(wsUrl), folder: path.resolve(folder) });
+  setToken(m, String(token));
+  cfg.machines[sid] = m;
+  save();
+  connect(sid);
+  return true;
+}
+
+function setFolder(sid, folder) {
+  sid = String(Number(sid));
+  const m = cfg.machines[sid];
+  if (!m || !folder || !fs.existsSync(folder)) return false;
+  m.folder = path.resolve(folder);
+  save();
+  const c = conns[sid];
+  if (c) { killTerms(c); send(c, { op: 'folder', folder: path.basename(m.folder) }); }
+  changed();
+  return true;
+}
+
+function remove(sid) {
+  sid = String(Number(sid));
+  const c = conns[sid];
+  if (c) { clearTimeout(c.timer); clearInterval(c.ping); killTerms(c); try { c.ws.close(); } catch (e) { /* уже */ } delete conns[sid]; }
+  delete cfg.machines[sid];
+  save();
+  changed();
+  return true;
+}
+
+function shutdown() {
+  for (const c of Object.values(conns)) { killTerms(c); try { c.ws.close(); } catch (e) { /* уже */ } }
+}
+
+module.exports = { init, state, add, setFolder, remove, shutdown };

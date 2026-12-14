@@ -37,6 +37,14 @@ jobs:
           cache: npm
       - run: npm ci
       - run: node node_modules/electron/install.js
+      # Терминал «Моего компьютера» (@lydell/node-pty): npm ставит готовый файл только под процессор этой машины, а мы
+      # собираем сразу под оба (Windows x64 + arm64, Mac universal, Linux x64 + arm64) — доставляем второй
+      - name: node-pty для всех процессоров
+        shell: bash
+        run: |
+          V=$(node -p "require('@lydell/node-pty/package.json').version")
+          case "${{ matrix.target }}" in win) P="win32-x64 win32-arm64";; mac) P="darwin-x64 darwin-arm64";; *) P="linux-x64 linux-arm64";; esac
+          npm install --no-save --force $(for p in $P; do printf "@lydell/node-pty-%s@%s " "$p" "$V"; done)
       # Linux: для .deb и AppImage на arm64
       - if: matrix.target == 'linux'
         run: sudo apt-get update && sudo apt-get install -y rpm libarchive-tools
