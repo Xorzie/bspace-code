@@ -6,7 +6,7 @@
 // «Обновлять автоматически» выключили — ничего не качаем сами, только спрашиваем.
 'use strict';
 
-const { app, dialog, shell, BrowserWindow } = require('electron');
+const { app, shell, BrowserWindow, ipcMain } = require('electron');
 const fs = require('fs');
 const path = require('path');
 
@@ -37,9 +37,76 @@ function newer(a, b) {             // a > b (x.y.z)
 }
 function set(s) { Object.assign(st, s); onChange(); }
 
-async function ask(message, detail, buttons) {
-  const r = await dialog.showMessageBox(win(), { type: 'info', message, detail, buttons, defaultId: 0, cancelId: buttons.length - 1, noLink: true });
-  return r.response;
+// 14.12: своё окно (update.html) вместо системного MessageBox — значок, версия, «что нового», полоса загрузки.
+// ask() ждёт кнопку (Esc / закрытие = последняя кнопка). progress: true — окно ещё и показывает загрузку.
+const dialogs = new Map();            // webContents.id → { resolve, w, last, progress }
+let progressDlg = null;
+
+function ask(message, detail, buttons, extra = {}) {
+  return new Promise((resolve) => {
+    const parent = win();
+    const w = new BrowserWindow({
+      width: 460, height: 200, useContentSize: true, frame: false, resizable: false, minimizable: false, maximizable: false,
+      fullscreenable: false, skipTaskbar: !!parent, parent: parent || undefined, modal: !!parent, show: false,
+      backgroundColor: '#121214', title: app.getName(), icon: path.join(__dirname, 'icon.png'),
+      webPreferences: { preload: path.join(__dirname, 'update-preload.js'), contextIsolation: true, sandbox: true, nodeIntegration: false },
+    });
+    const id = w.webContents.id;
+    const d = { resolve, w, last: buttons.length - 1, progress: !!extra.progress };
+    dialogs.set(id, d);
+    if (d.progress) progressDlg = d;
+    w.webContents.on('will-navigate', (e) => e.preventDefault());
+    w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
+    w.loadFile(path.join(__dirname, 'update.html'));
+    w.webContents.once('did-finish-load', () => w.webContents.send('upd:data', {
+      message, detail, buttons, ru: RU, progress: d.progress, notes: extra.notes || '',
+      sub: extra.sub || `${app.getName()} · ${tr('сейчас', 'current')} ${app.getVersion()}`,
+    }));
+    if (d.progress) w.webContents.once('did-finish-load', () => w.webContents.send('upd:progress', { percent: st.percent, text: `${st.percent}%` }));
+    w.on('closed', () => {
+      if (progressDlg === d) progressDlg = null;
+      if (dialogs.delete(id)) resolve(d.last);
+    });
+  });
+}
+
+ipcMain.on('upd:choose', (e, i) => {
+  const d = dialogs.get(e.sender.id);
+  if (!d) return;
+  dialogs.delete(e.sender.id);
+  d.resolve(Math.max(0, Math.min(d.last, Number(i) || 0)));
+  if (!d.w.isDestroyed()) d.w.close();
+});
+ipcMain.on('upd:height', (e, h) => {
+  const d = dialogs.get(e.sender.id);
+  if (!d || d.w.isDestroyed()) return;
+  d.w.setContentSize(460, Math.max(140, Math.min(520, Number(h) || 200)));
+  if (!d.w.isVisible()) d.w.show();
+});
+
+function closeProgress() {
+  const d = progressDlg;
+  progressDlg = null;
+  if (d && !d.w.isDestroyed()) { dialogs.delete(d.w.webContents.id); d.w.close(); }
+}
+
+function showProgress(version) {
+  if (progressDlg) return;
+  ask(tr(`Скачиваем версию ${version}`, `Downloading version ${version}`),
+    tr('Можно работать дальше — когда скачается, предложим перезапустить.', 'Keep working — we will offer a restart when it is ready.'),
+    [tr('Скрыть', 'Hide')], { progress: true, notes: notesCache.v === version ? notesCache.text : '' });
+}
+
+// «Что нового» — описание релиза (GitHub) через сайт: /api/code/release → notes
+const notesCache = { v: null, text: '' };
+async function fetchNotes(version) {
+  if (notesCache.v === version) return notesCache.text;
+  try {
+    const r = await fetch(new URL('/api/code/release', SITE), { cache: 'no-store' });
+    const d = r.ok ? await r.json() : {};
+    if (d.version === version) Object.assign(notesCache, { v: version, text: String(d.notes || '').trim().slice(0, 3000) });
+  } catch (e) { /* без заметок */ }
+  return notesCache.v === version ? notesCache.text : '';
 }
 
 function setupUpdater() {
@@ -59,27 +126,42 @@ function setupUpdater() {
       manualCheck = false;
       st.asked = info.version;
       const r = await ask(tr(`Доступна версия ${info.version}`, `Version ${info.version} is available`),
-        tr(`Сейчас у вас ${app.getVersion()}. Скачать и установить?`, `You have ${app.getVersion()}. Download and install?`),
-        [tr('Скачать', 'Download'), tr('Позже', 'Later')]);
-      if (r === 0) { set({ status: 'downloading' }); updater.downloadUpdate().catch(e => set({ status: 'error', error: String(e.message || e) })); }
+        tr('Скачать и установить?', 'Download and install?'),
+        [tr('Скачать', 'Download'), tr('Позже', 'Later')], { notes: await fetchNotes(info.version) });
+      if (r === 0) {
+        set({ status: 'downloading' });
+        showProgress(info.version);
+        updater.downloadUpdate().catch(e => set({ status: 'error', error: String(e.message || e) }));
+      }
     } else if (manualCheck) {
       manualCheck = false;
-      await ask(tr(`Скачиваем версию ${info.version}`, `Downloading version ${info.version}`),
-        tr('Когда скачается, предложим перезапустить приложение.', 'We will offer a restart when it is ready.'), ['OK']);
+      await fetchNotes(info.version);
+      showProgress(info.version);
     }
   });
-  updater.on('download-progress', (p) => set({ status: 'downloading', percent: Math.round(p.percent || 0) }));
+  updater.on('download-progress', (p) => {
+    set({ status: 'downloading', percent: Math.round(p.percent || 0) });
+    const d = progressDlg;
+    if (d && !d.w.isDestroyed()) {
+      const mb = (n) => (n / 1048576).toFixed(1);
+      d.w.webContents.send('upd:progress', { percent: p.percent,
+        text: `${Math.round(p.percent || 0)}% · ${mb(p.transferred || 0)} / ${mb(p.total || 0)} ${tr('МБ', 'MB')}` +
+          (p.bytesPerSecond ? ` · ${mb(p.bytesPerSecond)} ${tr('МБ/с', 'MB/s')}` : '') });
+    }
+  });
   updater.on('update-downloaded', async (info) => {
     set({ status: 'ready', version: info.version, percent: 100 });
+    closeProgress();
     const r = await ask(tr(`Версия ${info.version} готова`, `Version ${info.version} is ready`),
       tr('Перезапустить приложение и обновиться? Если позже — обновление установится при следующем выходе.',
         'Restart the app to update? If later, the update installs the next time you quit.'),
-      [tr('Перезапустить', 'Restart'), tr('Позже', 'Later')]);
+      [tr('Перезапустить', 'Restart'), tr('Позже', 'Later')], { notes: await fetchNotes(info.version) });
     if (r === 0) installNow();
     else updater.autoInstallOnAppQuit = true;      // «Позже» — поставим при выходе, даже если сами не качаем
   });
   updater.on('error', async (e) => {
     set({ status: 'error', error: String((e && e.message) || e).slice(0, 300) });
+    closeProgress();
     if (manualCheck) { manualCheck = false; await ask(tr('Не получилось проверить обновления', 'Could not check for updates'), st.error, ['OK']); }
   });
 }
@@ -97,7 +179,7 @@ async function checkBySite(manual) {
         const k = await ask(tr(`Доступна версия ${d.version}`, `Version ${d.version} is available`),
           tr(`Сейчас у вас ${app.getVersion()}. Откроем страницу загрузки — скачайте и установите поверх.`,
             `You have ${app.getVersion()}. We will open the download page — install it over this one.`),
-          [tr('Открыть страницу', 'Open the page'), tr('Позже', 'Later')]);
+          [tr('Открыть страницу', 'Open the page'), tr('Позже', 'Later')], { notes: String(d.notes || '').trim().slice(0, 3000) });
         if (k === 0) shell.openExternal(new URL('/code', SITE).toString());
       }
     } else {
@@ -112,7 +194,7 @@ async function checkBySite(manual) {
 
 async function check(manual = false) {
   if (st.status === 'downloading') {
-    if (manual) await ask(tr(`Скачиваем версию ${st.version}: ${st.percent}%`, `Downloading version ${st.version}: ${st.percent}%`), '', ['OK']);
+    if (manual) showProgress(st.version);
     return;
   }
   if (st.status === 'ready') { if (manual) installNowAsk(); return; }

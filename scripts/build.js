@@ -25,6 +25,14 @@ fs.copyFileSync(icon, path.join(ROOT, 'src', 'icon.png'));
 fs.writeFileSync(path.join(ROOT, 'src', 'brand.json'), JSON.stringify(brand, null, 2));
 
 const ru = brand.lang === 'ru';
+// 14.12: установщик «по шагам» вместо «в одно нажатие» (просьба Ильи — красивее): картинка сбоку и шапка в нашем стиле
+// (build/installerSidebar.bmp, build/installerHeader.bmp — tools/make_app_icon.py), выбор папки, «Запустить после
+// установки». Ставится в профиль человека без прав администратора (по умолчанию «только для меня»; «для всех» — с UAC).
+// Автообновления идут тихо (/S) — страниц не показывают.
+const WIZARD = {
+  oneClick: false, perMachine: false, selectPerMachineByDefault: false, allowToChangeInstallationDirectory: true,
+  runAfterFinish: true, deleteAppDataOnUninstall: false,
+};
 const config = {
   appId: brand.appId,
   productName: brand.productName,
@@ -45,7 +53,7 @@ const config = {
     ? [{ target: 'nsis-web', arch: ['x64', 'arm64'] }]
     : [{ target: 'nsis', arch: (process.env.BCODE_WIN_ARCH || 'x64').split(',') }] },
   nsisWeb: {
-    oneClick: true, perMachine: false, createDesktopShortcut: true, createStartMenuShortcut: true,
+    ...WIZARD, createDesktopShortcut: true, createStartMenuShortcut: true,
     shortcutName: brand.productName,
     artifactName: `${brand.artifactName}-\${version}-windows-web-setup.\${ext}`,
     installerLanguages: ru ? ['ru_RU', 'en_US'] : ['en_US'],
@@ -53,8 +61,7 @@ const config = {
   },
   publish: [{ provider: 'generic', url: `${brand.site}/download/${brand.id}/` }],
   nsis: {
-    oneClick: true,                 // как VS Code «User Installer»: ставится в профиль, без прав администратора
-    perMachine: false,
+    ...WIZARD,
     createDesktopShortcut: true,
     createStartMenuShortcut: true,
     shortcutName: brand.productName,

@@ -1,0 +1,48 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; style-src 'unsafe-inline'; script-src 'self'">
+<title>б.space code</title>
+<style>
+  :root { --bg: #121214; --card: #18181b; --line: #27272a; --fg: #ededed; --muted: #a1a1aa; --acc: #3b82f6; --acc2: #22d3ee; }
+  @media (prefers-color-scheme: light) { :root { --bg: #ffffff; --card: #f4f4f5; --line: #e4e4e7; --fg: #18181b; --muted: #52525b; } }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif;
+               user-select: none; overflow: hidden; }
+  body { border: 1px solid var(--line); }
+  .wrap { padding: 20px 22px 18px; }
+  .drag { -webkit-app-region: drag; position: absolute; inset: 0 0 auto 0; height: 34px; }
+  .head { display: flex; gap: 14px; align-items: center; margin-bottom: 10px; }
+  .head img { width: 48px; height: 48px; flex: none; }
+  h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .ver { color: var(--muted); font-size: 12.5px; margin-top: 2px; }
+  .detail { color: var(--muted); margin: 6px 0 0; white-space: pre-wrap; }
+  .notes { margin-top: 12px; background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px;
+           max-height: 150px; overflow: auto; font-size: 13px; white-space: pre-wrap; user-select: text; }
+  .notes b { display: block; font-size: 12px; color: var(--muted); font-weight: 600; margin-bottom: 4px; }
+  .bar { margin-top: 14px; height: 6px; border-radius: 3px; background: var(--card); border: 1px solid var(--line); overflow: hidden; }
+  .bar i { display: block; height: 100%; width: 0; background: linear-gradient(90deg, var(--acc), var(--acc2)); transition: width .3s; }
+  .pct { font-size: 12px; color: var(--muted); margin-top: 6px; }
+  .btns { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; -webkit-app-region: no-drag; }
+  button { font: 600 13.5px "Segoe UI", system-ui, sans-serif; padding: 8px 16px; border-radius: 7px; cursor: pointer;
+           border: 1px solid var(--line); background: transparent; color: var(--fg); }
+  button:hover { background: var(--card); }
+  button.main { background: var(--acc); border-color: var(--acc); color: #fff; }
+  button.main:hover { filter: brightness(1.1); }
+  button:focus-visible { outline: 2px solid var(--acc2); outline-offset: 2px; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<div class="drag"></div>
+<div class="wrap" id="wrap">
+  <div class="head"><img src="icon.png" alt=""><div><h1 id="msg"></h1><div class="ver" id="ver"></div></div></div>
+  <p class="detail" id="detail"></p>
+  <div class="notes" id="notes" hidden><b id="notes-t"></b><span id="notes-b"></span></div>
+  <div id="prog" hidden><div class="bar"><i id="bar"></i></div><div class="pct" id="pct"></div></div>
+  <div class="btns" id="btns"></div>
+</div>
+<script src="update-ui.js"></script>
+</body>
+</html>

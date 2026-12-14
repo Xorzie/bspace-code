@@ -6,6 +6,7 @@
 'use strict';
 
 const { app, BrowserWindow, Menu, shell, session, ipcMain, dialog, nativeTheme } = require('electron');
+const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
 
@@ -63,10 +64,40 @@ function hostAllowed(url) {
   }
 }
 
-// bspace://open/ide/12 → https://сайт/ide/12 (только пути нашего сайта)
+// 14.12: вход через браузер (капча Cloudflare внутри приложения не проходит). Кнопка «Войти через браузер» на странице
+// входа → случайный state (только в памяти) → браузер открывает сайт/app/connect?state=… → человек входит как обычно →
+// ссылка bspace://auth?code=…&state=… → сверяем state (чужая ссылка с чужим кодом не пройдёт) → /api/app/exchange
+// ставит cookie сессии в окне приложения. Сервер — backend/desktop_app.py.
+let loginState = null;
+const LOGIN_TTL = 15 * 60 * 1000;
+
+function startBrowserLogin() {
+  loginState = { state: crypto.randomBytes(24).toString('base64url'), at: Date.now() };
+  shell.openExternal(new URL(`/app/connect?state=${loginState.state}`, SITE).toString());
+}
+
+function finishBrowserLogin(win, u) {
+  const code = u.searchParams.get('code') || '', state = u.searchParams.get('state') || '';
+  const ok = loginState && Date.now() - loginState.at < LOGIN_TTL && state.length === loginState.state.length &&
+    crypto.timingSafeEqual(Buffer.from(state), Buffer.from(loginState.state));
+  if (!ok || !code) {
+    const ru = brand.lang === 'ru';
+    dialog.showMessageBox(win, { type: 'warning', message: ru ? 'Ссылка входа устарела' : 'Sign-in link expired',
+      detail: ru ? 'Нажмите «Войти через браузер» в приложении ещё раз.' : 'Click “Sign in with browser” in the app again.', buttons: ['OK'] });
+    return;
+  }
+  loginState = null;
+  const target = new URL('/api/app/exchange', SITE);
+  target.searchParams.set('code', code);
+  target.searchParams.set('state', state);
+  win.loadURL(target.toString());
+}
+
+// bspace://open/ide/12 → https://сайт/ide/12 (только пути нашего сайта); bspace://auth?… — вход через браузер
 function openDeepLink(win, link) {
   try {
     const u = new URL(link);
+    if (u.host === 'auth') { finishBrowserLogin(win, u); return; }
     const p = (u.host ? '/' + u.host : '') + u.pathname;
     const target = new URL(p.replace(/^\/open/, '') || brand.start, SITE);
     if (target.origin === SITE_ORIGIN) win.loadURL(target.toString());
@@ -195,6 +226,8 @@ ipcMain.handle('bcode:pick-folder', async (event) => {
   const r = await dialog.showOpenDialog(BrowserWindow.fromWebContents(event.sender), { properties: ['openDirectory'] });
   return r.canceled ? null : r.filePaths[0];
 });
+
+ipcMain.handle('bcode:login-browser', (event) => { if (fromSite(event)) startBrowserLogin(); return true; });
 
 ipcMain.handle('bcode:open-external', (event, url) => {
   if (fromSite(event) && /^https:\/\//.test(String(url))) shell.openExternal(String(url));
