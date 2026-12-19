@@ -404,6 +404,7 @@ function setFolder(sid, folder) {
   save();
   const c = conns[sid];
   if (c) { killTerms(c); send(c, { op: 'folder', folder: path.basename(m.folder) }); }
+  directKillFor(sid);
   changed();
   return true;
 }
@@ -412,6 +413,7 @@ function remove(sid) {
   sid = String(Number(sid));
   const c = conns[sid];
   if (c) { clearTimeout(c.timer); clearInterval(c.ping); killTerms(c); try { c.ws.close(); } catch (e) { /* уже */ } delete conns[sid]; }
+  directKillFor(sid);
   delete cfg.machines[sid];
   save();
   changed();
@@ -420,6 +422,37 @@ function remove(sid) {
 
 function shutdown() {
   for (const c of Object.values(conns)) { killTerms(c); try { c.ws.close(); } catch (e) { /* уже */ } }
+  for (const tid of [...direct.terms.keys()]) directClose(tid);
 }
 
-module.exports = { init, state, add, setFolder, remove, shutdown };
+// 19.12 (0.1.7): терминалы «Моего компьютера» ПРЯМО в окне приложения — node-pty ↔ IDE через IPC, мимо сервера
+// (раньше каждое нажатие шло на сервер в Германии и обратно). Только для компьютера, который сейчас на связи с сайтом
+// (сервер его принял — значит, подписка действует); папка и оболочки — те же, что у term_open.
+const direct = { terms: new Map(), ws: null, sids: new Map() };
+async function directOpen(sender, o) {
+  const sid = String(Number(o && o.sid));
+  if (!cfg.machines[sid] || !conns[sid] || conns[sid].state !== 'online') throw fail('offline', 'Компьютер не на связи с б.space');
+  const tid = String(o.tid || '').replace(/[^\w-]/g, '').slice(0, 40);
+  if (!tid || direct.terms.has(tid)) throw fail('tid', 'Неверный номер терминала');
+  if (direct.terms.size >= 12) throw fail('many', 'Слишком много терминалов');
+  // send(c, …) пишет в c.ws — подставляем «веб-сокет», который отдаёт вывод окну
+  const c = { terms: direct.terms, ws: { readyState: 1, send: (txt) => { try { if (!sender.isDestroyed()) sender.send('bcode:lt', txt); } catch (e) { /* окно закрыто */ } } } };
+  await ops.term_open(sid, { tid, kind: o.kind, cols: o.cols, rows: o.rows, cwd: o.cwd, run: o.run }, c);
+  direct.sids.set(tid, sid);
+  return { tid };
+}
+function directInput(tid, d) { const t = direct.terms.get(String(tid)); if (t) try { t.write(String(d || '')); } catch (e) { /* закрыт */ } }
+function directResize(tid, cols, rows) {
+  const t = direct.terms.get(String(tid));
+  if (t) try { t.resize(Math.max(20, cols | 0), Math.max(5, rows | 0)); } catch (e) { /* закрыт */ }
+}
+function directClose(tid) {
+  const t = direct.terms.get(String(tid));
+  if (t) { try { t.kill(); } catch (e) { /* уже нет */ } direct.terms.delete(String(tid)); }
+  direct.sids.delete(String(tid));
+}
+function directKillFor(sid) {                        // компьютер отключили / сменили папку — его терминалы закрываем
+  for (const [tid, s] of direct.sids) if (s === String(sid)) directClose(tid);
+}
+
+module.exports = { init, state, add, setFolder, remove, shutdown, directOpen, directInput, directResize, directClose, directKillFor };

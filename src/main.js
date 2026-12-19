@@ -140,6 +140,8 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       partition: `persist:${brand.id}`,       // вход на сайт сохраняется между запусками
       contextIsolation: true, nodeIntegration: false, sandbox: true, spellcheck: false,
+      // 0.1.7: свёрнутое окно не «засыпает» — таймеры IDE (опрос подключения, автодополнение) работают как обычно
+      backgroundThrottling: false,
     },
   });
   if (st.maximized) win.maximize();
@@ -164,6 +166,14 @@ function createWindow() {
   wc.setWindowOpenHandler(({ url }) => {
     if (/^https?:/.test(url)) shell.openExternal(url);
     return { action: 'deny' };
+  });
+  // 19.12 (0.1.7): Ctrl+= увеличивает, как Ctrl++ (Ctrl+Shift+=) — роль zoomIn ловит только «+»
+  wc.on('before-input-event', (event, input) => {
+    if (input.type !== 'keyDown' || input.alt || input.shift || !(input.control || input.meta)) return;
+    if (input.key === '=' || input.code === 'Equal' || input.code === 'NumpadAdd') {
+      event.preventDefault();
+      wc.setZoomLevel(Math.min(wc.getZoomLevel() + 0.5, 9));
+    }
   });
   // Нет связи — своя страница с кнопкой «Повторить»
   wc.on('did-fail-load', (_e, code, desc, url, isMain) => {
@@ -257,6 +267,14 @@ ipcMain.handle('bcode:la-add', (event, o) => fromSite(event) && o && typeof o ==
   wsUrl: (() => { try { const u = new URL(String(o.wsUrl)); return u.host === new URL(SITE).host ? u.toString() : ''; } catch (e) { return ''; } })(),
 }) : false);
 ipcMain.handle('bcode:la-remove', (event, sid) => fromSite(event) ? localAgent.remove(sid) : false);
+// 0.1.7: терминалы «Моего компьютера» напрямую (без сервера) — вывод приходит событием bcode:lt
+ipcMain.handle('bcode:lt-open', async (event, o) => {
+  if (!fromSite(event) || !o || typeof o !== 'object') return { error: 'denied' };
+  try { return await localAgent.directOpen(event.sender, o); } catch (e) { return { error: String(e.message || e), code: e.code || '' }; }
+});
+ipcMain.on('bcode:lt-in', (event, tid, d) => { if (fromSite(event)) localAgent.directInput(tid, d); });
+ipcMain.on('bcode:lt-resize', (event, tid, cols, rows) => { if (fromSite(event)) localAgent.directResize(tid, cols, rows); });
+ipcMain.on('bcode:lt-close', (event, tid) => { if (fromSite(event)) localAgent.directClose(tid); });
 
 // Локальное автодополнение (local-complete.js): модель на компьютере человека, код никуда не уходит
 const localComplete = require('./local-complete');

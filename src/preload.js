@@ -22,6 +22,12 @@ contextBridge.exposeInMainWorld('bcode', {
     add: (o) => ipcRenderer.invoke('bcode:la-add', o),
     remove: (sid) => ipcRenderer.invoke('bcode:la-remove', sid),
     onChange: (cb) => { if (typeof cb === 'function') ipcRenderer.on('bcode:la-changed', () => cb()); },
+    // 0.1.7: терминал прямо на этом компьютере (без сервера): open → {tid} | {error}; вывод — onTerm({op, tid, d})
+    termOpen: (o) => ipcRenderer.invoke('bcode:lt-open', o),
+    termInput: (tid, d) => ipcRenderer.send('bcode:lt-in', tid, d),
+    termResize: (tid, cols, rows) => ipcRenderer.send('bcode:lt-resize', tid, cols, rows),
+    termClose: (tid) => ipcRenderer.send('bcode:lt-close', tid),
+    onTerm: (cb) => { if (typeof cb === 'function') ipcRenderer.on('bcode:lt', (_e, txt) => { try { cb(JSON.parse(txt)); } catch (e) { /* не JSON */ } }); },
   },
   // Локальное автодополнение кода (модель на этом компьютере, local-complete.js)
   localComplete: {
