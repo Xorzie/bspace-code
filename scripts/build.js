@@ -22,6 +22,11 @@ if (!fs.existsSync(icon)) {
 }
 // Бренд и значок — рядом с main.js: приложение читает их при запуске
 fs.copyFileSync(icon, path.join(ROOT, 'src', 'icon.png'));
+// 19.12 (0.1.6): для Windows — свой значок с узкими полями (tools/make_app_icon.py → icon-win.png): в панели задач
+// рисунок по сетке Apple выглядел мелким рядом с VS Code / Chrome
+const winIcon = icon.replace(/\.png$/i, '-win.png');
+const hasWinIcon = fs.existsSync(winIcon);
+if (hasWinIcon) fs.copyFileSync(winIcon, path.join(ROOT, 'src', 'icon-win.png'));
 fs.writeFileSync(path.join(ROOT, 'src', 'brand.json'), JSON.stringify(brand, null, 2));
 
 const ru = brand.lang === 'ru';
@@ -51,7 +56,7 @@ const config = {
   // установщик на обе архитектуры (~240 МБ, сам ставит нужную). Потом — «nsis-web»: маленький установщик качает свою.
   // BCODE_WIN_WEB=1 — «nsis-web»: крошечный установщик (~1–2 МБ) сам определяет x64 / arm64 и докачивает свою версию
   // с нашего сайта (brand.site + /download/<id>/); пакеты .7z выкладываются туда же. Это и есть «один файл для всех».
-  win: { target: process.env.BCODE_WIN_WEB === '1'
+  win: { ...(hasWinIcon ? { icon: winIcon } : {}), target: process.env.BCODE_WIN_WEB === '1'
     ? [{ target: 'nsis-web', arch: ['x64', 'arm64'] }]
     : [{ target: 'nsis', arch: (process.env.BCODE_WIN_ARCH || 'x64').split(',') }] },
   nsisWeb: {

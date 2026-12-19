@@ -1,0 +1,18 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'self'">
+<title>б.space code</title>
+<!-- 19.12 (0.1.6): затемнение главного окна под окном «Версия готова» (updater.js ask(…, {dim: true})).
+     Клик по затемнению или Esc = «Позже». -->
+<style>
+  html, body { margin: 0; height: 100%; background: rgba(0, 0, 0, .45); cursor: default; }
+  body { animation: in .18s ease-out; }
+  @keyframes in { from { opacity: 0; } }
+</style>
+</head>
+<body>
+<script src="dim-ui.js"></script>
+</body>
+</html>

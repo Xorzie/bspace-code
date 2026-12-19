@@ -19,7 +19,7 @@ const START_TIMEOUT_MS = 90 * 1000;
 let SITE = '';
 const st = { enabled: false, model: 'fast', job: null, error: null, running: false };
 let manifest = null;
-let proc = null, port = 0, key = '', startPromise = null, idleTimer = null, inflight = null;
+let proc = null, port = 0, key = '', startPromise = null, idleTimer = null, inflight = null, timeouts = 0;
 
 const root = () => path.join(app.getPath('userData'), 'local-ai');
 const cfgFile = () => path.join(root(), 'settings.json');
@@ -204,11 +204,14 @@ function touchIdle() {
   idleTimer = setTimeout(stop, IDLE_MS);
 }
 
-// Дополнение: курсор в строке с кодом — до конца строки (как «full line» в JetBrains); req.multiline (курсор на новой
-// пустой строке) — несколько строк, до первой пустой строки, не больше MULTI_LINES; жадно (top_k 1)
-const MULTI_LINES = 8;
+// Дополнение: курсор в строке с кодом — до конца строки (как «full line» в JetBrains); req.multiline (после курсора пусто) —
+// несколько строк; жадно (top_k 1). 19.12 (0.1.6): без n_indent (он обрывал подсказку на строке левее — «else:» терялся) и
+// без обрезки до 8 строк: IDE сама режет на пустой строке и НЕ показывает подсказки длиннее 20 строк (ide-local-complete.js
+// lcClean) — поэтому отдаём больше, чтобы IDE видела, что подсказка длиннее
+const MULTI_LINES = 40;
 async function complete(req) {
   if (!st.enabled) return { text: '' };
+  if (proc && proc.exitCode !== null) stop();          // движок завершился сам — поднимем заново
   const prefix = String(req.prefix || '').slice(-6000);
   const suffix = String(req.suffix || '').slice(0, 2000);
   const extra = Array.isArray(req.extra) ? req.extra.slice(0, 3).map(x => ({ filename: String(x.filename || '').slice(0, 200), text: String(x.text || '').slice(0, 4000) })) : [];
@@ -216,15 +219,14 @@ async function complete(req) {
   touchIdle();
   if (inflight) inflight.abort();                     // новый запрос отменяет прошлый (человек печатает дальше)
   const ac = inflight = new AbortController();
-  const timer = setTimeout(() => ac.abort(), 4000);
+  const timer = setTimeout(() => { ac.timedOut = true; ac.abort(); }, req.multiline ? 6500 : 4000);
   try {
     const r = await fetch(`http://127.0.0.1:${port}/infill`, {
       method: 'POST', signal: ac.signal,
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
       body: JSON.stringify(req.multiline ? {
         input_prefix: prefix, input_suffix: suffix, input_extra: extra,
-        n_predict: 160, top_k: 1, cache_prompt: true, stream: false, stop: ['\n\n'], t_max_predict_ms: 2500,
-        n_indent: Math.max(0, Math.min(40, Number(req.indent) || 0)),
+        n_predict: 420, top_k: 1, cache_prompt: true, stream: false, stop: ['\n\n'], t_max_predict_ms: 4500,
       } : {
         input_prefix: prefix, input_suffix: suffix, input_extra: extra,
         n_predict: 48, top_k: 1, cache_prompt: true, stream: false, stop: ['\n'], t_max_predict_ms: 1500,
@@ -232,11 +234,16 @@ async function complete(req) {
     });
     if (!r.ok) return { text: '', error: `engine ${r.status}` };
     const d = await r.json();
+    timeouts = 0;
     let text = String(d.content || '').replace(/\r/g, '');
     if (req.multiline) text = text.split('\n').slice(0, MULTI_LINES).join('\n').replace(/\s+$/, '');
     return { text };
   } catch (e) {
-    return { text: '', error: e.name === 'AbortError' ? 'cancelled' : String(e.message || e) };
+    // 19.12 (0.1.6): движок не отвечает (не отмена) — гасим, следующий запрос поднимет его заново (раньше после такого
+    // сбоя подсказки могли пропасть до перезапуска приложения)
+    // Свой срок (4 с) вышел два раза подряд — движок завис (например, Windows приостановила его, пока окно было свёрнуто)
+    if (e.name !== 'AbortError' || (ac.timedOut && ++timeouts >= 2)) { timeouts = 0; stop(); }
+    return { text: '', error: e.name === 'AbortError' ? (ac.timedOut ? 'timeout' : 'cancelled') : String(e.message || e) };
   } finally {
     clearTimeout(timer);
     if (inflight === ac) inflight = null;

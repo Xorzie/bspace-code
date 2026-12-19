@@ -123,12 +123,18 @@ function saveState(win) {
   } catch (e) { /* не страшно */ }
 }
 
+// 19.12 (0.1.6): на Windows значок окна (он же в панели задач) — с узкими полями, крупнее (scripts/build.js)
+function appIcon() {
+  const win = path.join(__dirname, 'icon-win.png');
+  return process.platform === 'win32' && fs.existsSync(win) ? win : path.join(__dirname, 'icon.png');
+}
+
 function createWindow() {
   const st = readState();
   const win = new BrowserWindow({
     width: st.width || 1400, height: st.height || 900, x: st.x, y: st.y, minWidth: 760, minHeight: 500,
     title: brand.productName, backgroundColor: brand.background, show: false,
-    icon: path.join(__dirname, 'icon.png'),
+    icon: appIcon(),
     autoHideMenuBar: true,
     webPreferences: {
       preload: path.join(__dirname, 'preload.js'),

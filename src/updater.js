@@ -42,18 +42,61 @@ function set(s) { Object.assign(st, s); onChange(); }
 const dialogs = new Map();            // webContents.id → { resolve, w, last, progress }
 let progressDlg = null;
 
+// 19.12 (0.1.6): extra.dim — главное окно затемняется (своё прозрачное окно поверх него, dim.html), окно вопроса — по центру
+// главного; клик по затемнению = последняя кнопка («Позже»). Само не закрывается: ни по таймеру, ни при сворачивании —
+// дочерние окна Windows сворачиваются и разворачиваются вместе с главным.
+const PREFS = () => ({ preload: path.join(__dirname, 'update-preload.js'), contextIsolation: true, sandbox: true, nodeIntegration: false });
+
+function mainWin() {
+  return BrowserWindow.getAllWindows().find(x => !x.isDestroyed() && !x.getParentWindow() && !dialogsByWin(x)) || null;
+}
+function dialogsByWin(x) {
+  for (const d of dialogs.values()) if (d.w === x || d.dim === x) return d;
+  return null;
+}
+function centerOn(d) {
+  if (!d.dim || d.w.isDestroyed() || !d.owner || d.owner.isDestroyed()) return;
+  const pb = d.owner.getBounds(), [cw, ch] = d.w.getSize();
+  d.w.setPosition(Math.round(pb.x + (pb.width - cw) / 2), Math.round(pb.y + (pb.height - ch) / 2));
+}
+
 function ask(message, detail, buttons, extra = {}) {
   return new Promise((resolve) => {
-    const parent = win();
+    const parent = extra.dim ? (mainWin() || win()) : win();
+    let dim = null;
+    if (extra.dim && parent && !parent.isDestroyed()) {
+      dim = new BrowserWindow({
+        ...parent.getBounds(), parent, frame: false, transparent: true, backgroundColor: '#00000000', resizable: false, movable: false,
+        minimizable: false, maximizable: false, fullscreenable: false, skipTaskbar: true, hasShadow: false, show: false,
+        title: app.getName(), webPreferences: PREFS(),
+      });
+      dim.loadFile(path.join(__dirname, 'dim.html'));
+      dim.webContents.on('will-navigate', (e) => e.preventDefault());
+      dim.once('ready-to-show', () => { if (!dim.isDestroyed()) dim.showInactive(); });
+    }
     const w = new BrowserWindow({
       width: 460, height: 200, useContentSize: true, frame: false, resizable: false, minimizable: false, maximizable: false,
-      fullscreenable: false, skipTaskbar: !!parent, parent: parent || undefined, modal: !!parent, show: false,
-      backgroundColor: '#121214', title: app.getName(), icon: path.join(__dirname, 'icon.png'),
-      webPreferences: { preload: path.join(__dirname, 'update-preload.js'), contextIsolation: true, sandbox: true, nodeIntegration: false },
+      fullscreenable: false, skipTaskbar: !!parent, parent: dim || parent || undefined, modal: !!parent && !dim, show: false,
+      backgroundColor: '#121214', title: app.getName(), icon: path.join(__dirname, 'icon.png'), webPreferences: PREFS(),
     });
     const id = w.webContents.id;
-    const d = { resolve, w, last: buttons.length - 1, progress: !!extra.progress };
+    const d = { resolve, w, dim, owner: dim ? parent : null, last: buttons.length - 1, progress: !!extra.progress };
     dialogs.set(id, d);
+    if (dim) {
+      dialogs.set(dim.webContents.id, d);
+      const follow = () => {
+        if (dim.isDestroyed() || parent.isDestroyed()) return;
+        dim.setBounds(parent.getBounds());
+        centerOn(d);
+      };
+      const back = () => { if (!w.isDestroyed() && w.isVisible()) w.focus(); };     // развернули — окно вопроса снова впереди
+      parent.on('move', follow); parent.on('resize', follow); parent.on('maximize', follow); parent.on('unmaximize', follow);
+      parent.on('restore', back);
+      d.unfollow = () => {
+        for (const ev of ['move', 'resize', 'maximize', 'unmaximize']) parent.removeListener(ev, follow);
+        parent.removeListener('restore', back);
+      };
+    }
     if (d.progress) progressDlg = d;
     w.webContents.on('will-navigate', (e) => e.preventDefault());
     w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -65,29 +108,39 @@ function ask(message, detail, buttons, extra = {}) {
     if (d.progress) w.webContents.once('did-finish-load', () => w.webContents.send('upd:progress', { percent: st.percent, text: `${st.percent}%` }));
     w.on('closed', () => {
       if (progressDlg === d) progressDlg = null;
-      if (dialogs.delete(id)) resolve(d.last);
+      const open = dialogs.has(id);
+      forget(d);
+      if (open) resolve(d.last);
     });
   });
+}
+
+// убрать окно вопроса из списка (и его затемнение)
+function forget(d) {
+  for (const [k, v] of dialogs) if (v === d) dialogs.delete(k);
+  if (d.unfollow) { d.unfollow(); d.unfollow = null; }
+  if (d.dim && !d.dim.isDestroyed()) d.dim.close();
 }
 
 ipcMain.on('upd:choose', (e, i) => {
   const d = dialogs.get(e.sender.id);
   if (!d) return;
-  dialogs.delete(e.sender.id);
+  forget(d);
   d.resolve(Math.max(0, Math.min(d.last, Number(i) || 0)));
   if (!d.w.isDestroyed()) d.w.close();
 });
 ipcMain.on('upd:height', (e, h) => {
   const d = dialogs.get(e.sender.id);
-  if (!d || d.w.isDestroyed()) return;
+  if (!d || d.w.isDestroyed() || e.sender.id !== d.w.webContents.id) return;
   d.w.setContentSize(460, Math.max(140, Math.min(520, Number(h) || 200)));
+  centerOn(d);
   if (!d.w.isVisible()) d.w.show();
 });
 
 function closeProgress() {
   const d = progressDlg;
   progressDlg = null;
-  if (d && !d.w.isDestroyed()) { dialogs.delete(d.w.webContents.id); d.w.close(); }
+  if (d && !d.w.isDestroyed()) { forget(d); d.w.close(); }
 }
 
 function showProgress(version) {
@@ -155,7 +208,7 @@ function setupUpdater() {
     const r = await ask(tr(`Версия ${info.version} готова`, `Version ${info.version} is ready`),
       tr('Перезапустить приложение и обновиться? Если позже — обновление установится при следующем выходе.',
         'Restart the app to update? If later, the update installs the next time you quit.'),
-      [tr('Перезапустить', 'Restart'), tr('Позже', 'Later')], { notes: await fetchNotes(info.version) });
+      [tr('Перезапустить', 'Restart'), tr('Позже', 'Later')], { notes: await fetchNotes(info.version), dim: true });
     if (r === 0) installNow();
     else updater.autoInstallOnAppQuit = true;      // «Позже» — поставим при выходе, даже если сами не качаем
   });
@@ -205,7 +258,7 @@ async function check(manual = false) {
 
 async function installNowAsk() {
   const r = await ask(tr(`Версия ${st.version} готова`, `Version ${st.version} is ready`), tr('Перезапустить и обновиться?', 'Restart to update?'),
-    [tr('Перезапустить', 'Restart'), tr('Позже', 'Later')]);
+    [tr('Перезапустить', 'Restart'), tr('Позже', 'Later')], { dim: true });
   if (r === 0) installNow();
 }
 

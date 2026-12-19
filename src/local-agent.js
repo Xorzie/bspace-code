@@ -244,7 +244,7 @@ const ops = {
     if (WIN) {
       if (kind === 'cmd') file = process.env.ComSpec || 'cmd.exe';
       else if (kind === 'bash') { file = findBash(); args = ['--login', '-i']; if (!file) throw fail('nobash', 'Для bash на Windows установите Git для Windows (git-scm.com)'); }
-      else file = 'powershell.exe';
+      else { file = 'powershell.exe'; args = ['-NoLogo']; }          // 19.12 (0.1.6): без заставки — быстрее и чище
     } else if (kind === 'sh') file = '/bin/sh';
     else if (kind === 'bash') { file = findBash(); args = ['-l']; }
     else { file = process.env.SHELL || findBash(); args = ['-l']; }
