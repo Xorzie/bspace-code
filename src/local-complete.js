@@ -19,7 +19,7 @@ const START_TIMEOUT_MS = 90 * 1000;
 let SITE = '';
 const st = { enabled: false, model: 'fast', job: null, error: null, running: false };
 let manifest = null;
-let proc = null, port = 0, key = '', startPromise = null, idleTimer = null, inflight = null, timeouts = 0;
+let proc = null, port = 0, key = '', startPromise = null, idleTimer = null, inflight = null, timeouts = 0, slowRuns = 0;
 
 const root = () => path.join(app.getPath('userData'), 'local-ai');
 const cfgFile = () => path.join(root(), 'settings.json');
@@ -177,6 +177,9 @@ async function start() {
       '--no-webui', '-c', '4096', '-t', String(threads), '--parallel', '1'],
       { cwd: path.dirname(modelPath(mm)), windowsHide: true, stdio: 'ignore' });
     proc = p;
+    // 20.12 (0.1.8): свернули окно — Windows может перевести фоновый движок в экономный режим (медленные ядра, низкая
+    // частота), и он к своему сроку ничего не успевает написать: подсказки пропадали без ошибки. Приоритет повыше.
+    try { os.setPriority(p.pid, os.constants.priority.PRIORITY_ABOVE_NORMAL); } catch (e) { /* нет прав — как есть */ }
     p.on('exit', () => { if (proc === p) { proc = null; st.running = false; } });
     const until = Date.now() + START_TIMEOUT_MS;
     while (Date.now() < until) {
@@ -237,7 +240,13 @@ async function complete(req) {
     timeouts = 0;
     let text = String(d.content || '').replace(/\r/g, '');
     if (req.multiline) text = text.split('\n').slice(0, MULTI_LINES).join('\n').replace(/\s+$/, '');
-    return { text };
+    // 20.12 (0.1.8): движок «замедлился» (после сворачивания окна) — пустой ответ к сроку или меньше 4 токенов в секунду —
+    // два раза подряд → гасим, следующий запрос поднимет новый процесс (уже из активного окна, на полной скорости)
+    const tm = d.timings || {};
+    const tps = Number(tm.predicted_per_second) || 0, ms = Number(tm.predicted_ms) || 0, n = Number(tm.predicted_n) || 0;
+    const slow = (n >= 4 && tps > 0 && tps < 4) || (!text.trim() && ms > (req.multiline ? 4000 : 1300));
+    if (slow) { if (++slowRuns >= 2) { slowRuns = 0; stop(); } } else slowRuns = 0;
+    return { text, stats: { n, ms: Math.round(ms), tps: Math.round(tps * 10) / 10, slow } };
   } catch (e) {
     // 19.12 (0.1.6): движок не отвечает (не отмена) — гасим, следующий запрос поднимет его заново (раньше после такого
     // сбоя подсказки могли пропасть до перезапуска приложения)

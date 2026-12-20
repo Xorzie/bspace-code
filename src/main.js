@@ -175,6 +175,11 @@ function createWindow() {
       wc.setZoomLevel(Math.min(wc.getZoomLevel() + 0.5, 9));
     }
   });
+  // 20.12 (0.1.8): Windows завершает работу (в т.ч. кнопкой питания) — просим страницу сразу сохранить копии
+  // несохранённых вкладок (backups.js). Страница отвечает синхронно (bcode:bk-flush-sync), пока окно ещё живо.
+  const flushBackups = () => { try { wc.send('bcode:bk-flush'); } catch (e) { /* уже закрыто */ } };
+  win.on('query-session-end', flushBackups);
+  win.on('session-end', flushBackups);
   // Нет связи — своя страница с кнопкой «Повторить»
   wc.on('did-fail-load', (_e, code, desc, url, isMain) => {
     if (isMain && code !== -3) win.loadFile(path.join(__dirname, 'offline.html'), { query: { url: url || SITE, desc } });
@@ -272,6 +277,11 @@ ipcMain.handle('bcode:lt-open', async (event, o) => {
   if (!fromSite(event) || !o || typeof o !== 'object') return { error: 'denied' };
   try { return await localAgent.directOpen(event.sender, o); } catch (e) { return { error: String(e.message || e), code: e.code || '' }; }
 });
+// 0.1.8: дерево и открытие файлов «Моего компьютера» напрямую (только чтение)
+ipcMain.handle('bcode:la-op', async (event, o) => {
+  if (!fromSite(event) || !o || typeof o !== 'object') return { error: 'denied' };
+  try { return { ok: true, ...(await localAgent.directOp(o)) }; } catch (e) { return { error: String(e.message || e), code: e.code || '' }; }
+});
 ipcMain.on('bcode:lt-in', (event, tid, d) => { if (fromSite(event)) localAgent.directInput(tid, d); });
 ipcMain.on('bcode:lt-resize', (event, tid, cols, rows) => { if (fromSite(event)) localAgent.directResize(tid, cols, rows); });
 ipcMain.on('bcode:lt-close', (event, tid) => { if (fromSite(event)) localAgent.directClose(tid); });
@@ -291,6 +301,13 @@ ipcMain.handle('bcode:lc-remove', (event) => fromSite(event) ? localComplete.rem
 ipcMain.handle('bcode:lc-complete', (event, req) => fromSite(event) && req && typeof req === 'object'
   ? localComplete.complete(req).catch(e => ({ text: '', error: String(e.message || e) })) : { text: '' });
 
+// 20.12 (0.1.8): резервные копии несохранённых файлов IDE (backups.js)
+const backups = require('./backups');
+ipcMain.handle('bcode:bk-put', (event, x) => fromSite(event) ? backups.apply(x) : false);
+ipcMain.handle('bcode:bk-list', (event, q) => fromSite(event) ? backups.list(q) : []);
+// синхронно — из beforeunload и при завершении работы Windows (асинхронный ответ страница уже не дождётся)
+ipcMain.on('bcode:bk-flush-sync', (event, list) => { event.returnValue = fromSite(event) ? backups.applyMany(list) : 0; });
+
 // Обновления для IDE (пункт «Справка» → «Обновления приложения»): состояние, проверка, автообновление вкл / выкл
 ipcMain.handle('bcode:update-state', (event) => fromSite(event) ? updater.state() : null);
 ipcMain.handle('bcode:update-check', (event) => { if (fromSite(event)) updater.check(true); });
@@ -298,6 +315,13 @@ ipcMain.handle('bcode:update-auto', (event, on) => { if (fromSite(event)) update
 
 let menuTimer = null;
 app.whenReady().then(() => {
+  backups.init(app.getPath('userData'));
+  // macOS / Linux: система выключается — та же просьба сохранить копии (на Windows — session-end у окна)
+  try {
+    require('electron').powerMonitor.on('shutdown', () => {
+      for (const w of BrowserWindow.getAllWindows()) { try { w.webContents.send('bcode:bk-flush'); } catch (e) { /* закрыто */ } }
+    });
+  } catch (e) { /* нет powerMonitor */ }
   localComplete.init(process.env.BCODE_DL_SITE || brand.site);
   // состояние «Моего компьютера» меняется (подключился / отключился) — сообщаем открытым окнам сайта
   localAgent.init(app.getVersion(), () => {

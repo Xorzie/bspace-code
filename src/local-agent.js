@@ -455,4 +455,16 @@ function directKillFor(sid) {                        // компьютер от�
   for (const [tid, s] of direct.sids) if (s === String(sid)) directClose(tid);
 }
 
-module.exports = { init, state, add, setFolder, remove, shutdown, directOpen, directInput, directResize, directClose, directKillFor };
+// 20.12 (0.1.8): чтение папки и файлов «Моего компьютера» прямо из окна (без сервера в Германии) — дерево и открытие
+// файлов как в VS Code. Только чтение (list / read / stat) и только у компьютера, который на связи с сайтом (подписка
+// действует); правки и команды по-прежнему идут через сайт. Папка — та же, выход за неё — так же запрещён (resolveIn).
+const DIRECT_OPS = new Set(['list', 'read', 'stat']);
+async function directOp(o) {
+  const sid = String(Number(o && o.sid));
+  if (!cfg.machines[sid] || !conns[sid] || conns[sid].state !== 'online') throw fail('offline', 'Компьютер не на связи с б.space');
+  if (!DIRECT_OPS.has(o.op)) throw fail('bad', 'Недоступно');
+  try { return await ops[o.op](sid, { path: String(o.path || '/'), max: MAX_OUT }); }
+  catch (e) { throw ioErr(e); }
+}
+
+module.exports = { init, state, add, setFolder, remove, shutdown, directOpen, directInput, directResize, directClose, directKillFor, directOp };

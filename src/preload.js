@@ -23,11 +23,20 @@ contextBridge.exposeInMainWorld('bcode', {
     remove: (sid) => ipcRenderer.invoke('bcode:la-remove', sid),
     onChange: (cb) => { if (typeof cb === 'function') ipcRenderer.on('bcode:la-changed', () => cb()); },
     // 0.1.7: терминал прямо на этом компьютере (без сервера): open → {tid} | {error}; вывод — onTerm({op, tid, d})
+    // 0.1.8: list / read / stat в папке проекта напрямую → {ok, …} | {error, code}
+    op: (o) => ipcRenderer.invoke('bcode:la-op', o),
     termOpen: (o) => ipcRenderer.invoke('bcode:lt-open', o),
     termInput: (tid, d) => ipcRenderer.send('bcode:lt-in', tid, d),
     termResize: (tid, cols, rows) => ipcRenderer.send('bcode:lt-resize', tid, cols, rows),
     termClose: (tid) => ipcRenderer.send('bcode:lt-close', tid),
     onTerm: (cb) => { if (typeof cb === 'function') ipcRenderer.on('bcode:lt', (_e, txt) => { try { cb(JSON.parse(txt)); } catch (e) { /* не JSON */ } }); },
+  },
+  // 20.12 (0.1.8): резервные копии несохранённых файлов IDE (backups.js) — как «hot exit» в VS Code
+  backups: {
+    put: (e) => ipcRenderer.invoke('bcode:bk-put', e),
+    list: (q) => ipcRenderer.invoke('bcode:bk-list', q),
+    flushSync: (list) => ipcRenderer.sendSync('bcode:bk-flush-sync', list),
+    onFlush: (cb) => { if (typeof cb === 'function') ipcRenderer.on('bcode:bk-flush', () => cb()); },
   },
   // Локальное автодополнение кода (модель на этом компьютере, local-complete.js)
   localComplete: {
