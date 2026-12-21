@@ -1,7 +1,7 @@
 {
   "name": "bcode",
   "productName": "б.space code",
-  "version": "0.1.8",
+  "version": "0.1.9",
   "description": "б.space code — настольное приложение онлайн-IDE с ИИ-агентами",
   "main": "src/main.js",
   "private": true,

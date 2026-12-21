@@ -134,7 +134,58 @@ function ioErr(e) {
 }
 
 // ---------------------------------------------------------------- операции
+// 20.12 (0.1.9): служебные данные б.space AI — диалоги и копии файлов для отката — НЕ в папке проекта, а в папке данных
+// приложения: userData/ai-data/<номер компьютера>/. Операции data_* пускают только туда (тот же resolveIn).
+function dataRoot(sid) {
+  const d = path.join(app.getPath('userData'), 'ai-data', String(sid).replace(/[^0-9]/g, '') || '0');
+  fs.mkdirSync(d, { recursive: true });
+  return d;
+}
+
 const ops = {
+  // 20.12 (0.1.9): команда с выводом по кускам (exec_out) — для агентов компаний; exec_kill — остановить («Стоп» в IDE)
+  async exec_stream(sid, m, c) {
+    const sh = cmdShell();
+    if (!sh) return { code: 127, out: '', err: 'Для команд на Windows нужен Git для Windows (в нём bash)' };
+    c.procs = c.procs || new Map();
+    try {
+      return await runProc(sh, ['-lc', String(m.cmd || '')], rootOf(sid), Math.max(5, Math.min(Number(m.timeout) || 120, 3600)),
+        (k, d) => send(c, { op: 'exec_out', rid: m.id, k, d }), kill => c.procs.set(m.id, kill));
+    } finally { c.procs.delete(m.id); }
+  },
+  async exec_kill(sid, m, c) {
+    const kill = c.procs && c.procs.get(m.rid);
+    if (kill) kill();
+    return { killed: !!kill };
+  },
+  async data_read(sid, m) {
+    const f = await resolveIn(dataRoot(sid), m.path);
+    try { return { content: await fsp.readFile(f, 'utf8') }; } catch (e) { if (e.code === 'ENOENT') return { missing: true }; throw e; }
+  },
+  async data_write(sid, m) {
+    const f = await resolveIn(dataRoot(sid), m.path);
+    await fsp.mkdir(path.dirname(f), { recursive: true });
+    const tmp = f + '.tmp';
+    await fsp.writeFile(tmp, String(m.content || ''), { mode: 0o600 });
+    await fsp.rename(tmp, f);
+    return {};
+  },
+  async data_append(sid, m) {
+    const f = await resolveIn(dataRoot(sid), m.path);
+    await fsp.mkdir(path.dirname(f), { recursive: true });
+    await fsp.appendFile(f, String(m.content || ''), { mode: 0o600 });
+    return {};
+  },
+  async data_delete(sid, m) {
+    const f = await resolveIn(dataRoot(sid), m.path);
+    if (f === dataRoot(sid)) throw fail('bad', 'Нельзя удалить всю папку данных');
+    await fsp.rm(f, { recursive: true, force: true });
+    return {};
+  },
+  async data_list(sid, m) {
+    const f = await resolveIn(dataRoot(sid), m.path);
+    try { return { names: await fsp.readdir(f) }; } catch (e) { if (e.code === 'ENOENT') return { names: [] }; throw e; }
+  },
   async list(sid, m) {
     const dir = await resolveIn(rootOf(sid), m.path);
     const items = await fsp.readdir(dir, { withFileTypes: true });
@@ -271,7 +322,7 @@ function runner(name, kind) {
   return WIN ? q : `./${name}`;
 }
 
-function runProc(file, args, cwd, timeoutSec) {
+function runProc(file, args, cwd, timeoutSec, onChunk, onKill) {
   return new Promise((resolve) => {
     let out = '', err = '', done = false;
     let child;
@@ -282,8 +333,10 @@ function runProc(file, args, cwd, timeoutSec) {
       else { try { child.kill('SIGKILL'); } catch (e) { /* уже нет */ } }
     };
     const timer = setTimeout(() => { err += `\n[б.space] команда остановлена: дольше ${timeoutSec} с`; kill(); }, timeoutSec * 1000);
-    child.stdout.on('data', d => { if (out.length < MAX_OUT) out += d.toString('utf8'); });
-    child.stderr.on('data', d => { if (err.length < MAX_OUT) err += d.toString('utf8'); });
+    if (onKill) onKill(kill);
+    // 20.12 (0.1.9): onChunk — вывод сразу по кускам (агенты компаний печатают ответ по ходу, а не в конце)
+    child.stdout.on('data', d => { const s = d.toString('utf8'); if (onChunk) onChunk('out', s); else if (out.length < MAX_OUT) out += s; });
+    child.stderr.on('data', d => { const s = d.toString('utf8'); if (onChunk) onChunk('err', s); else if (err.length < MAX_OUT) err += s; });
     child.on('error', e => { if (!done) { done = true; clearTimeout(timer); resolve({ code: -1, out, err: err + String(e.message || e) }); } });
     child.on('close', code => { if (!done) { done = true; clearTimeout(timer); resolve({ code: code == null ? -1 : code, out, err }); } });
   });
