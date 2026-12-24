@@ -103,15 +103,58 @@ const isFile = p => { try { return fs.statSync(p).isFile(); } catch (e) { return
 const verOf = n => ((/-(\d+(?:\.\d+)+)/.exec(n) || [])[1] || '0').split('.').map(Number);
 const byVersion = (a, b) => { const x = verOf(a), y = verOf(b); for (let i = 0; i < 4; i++) if ((x[i] || 0) !== (y[i] || 0)) return (y[i] || 0) - (x[i] || 0); return 0; };
 
+// 24.12: на Windows `npm i -g` ставит не .exe, а обёртку claude.cmd → node_modules\\…\\cli.js (или .exe внутри пакета). Саму .cmd без
+// оболочки не запустить, поэтому читаем из неё путь: .exe — напрямую, .js — через node.
+function fromShim(file) {
+  let text;
+  try { text = fs.readFileSync(file, 'utf8').slice(0, 4000); } catch (e) { return null; }
+  const m = /"%(?:~dp0|dp0%)\\?([^"%]*node_modules[^"%]*\.(?:exe|js|mjs|cjs))"/i.exec(text);
+  const target = m && path.join(path.dirname(file), m[1]);
+  if (!target || !isFile(target)) return null;
+  if (/\.exe$/i.test(target)) return { bin: target, pre: [] };
+  const near = path.join(path.dirname(file), 'node.exe');
+  const node = isFile(near) ? near : pathDirs().map(d => path.join(d, 'node.exe')).find(isFile);
+  return node ? { bin: node, pre: [target] } : null;
+}
+const pathDirs = () => String(process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
+
+// 24.12: копия Claude Code внутри настольного Claude: <данные приложения>/claude-code/<версия>/claude(.exe | .app). Берём последней —
+// после PATH и расширений редакторов. Обычная установка, Microsoft Store (папка пакета), macOS, Linux.
+function desktopClaude(home) {
+  const roots = [path.join(process.env.APPDATA || path.join(home, 'AppData', 'Roaming'), 'Claude')];
+  if (WIN) {
+    const pk = path.join(process.env.LOCALAPPDATA || path.join(home, 'AppData', 'Local'), 'Packages');
+    try { for (const d of fs.readdirSync(pk)) if (/^Claude_/i.test(d)) roots.push(path.join(pk, d, 'LocalCache', 'Roaming', 'Claude')); } catch (e) { /* нет */ }
+  } else roots.splice(0, 1, path.join(home, 'Library', 'Application Support', 'Claude'), path.join(home, '.config', 'Claude'));
+  for (const r of roots) {
+    let list = [];
+    try { list = fs.readdirSync(path.join(r, 'claude-code')).filter(n => /^\d/.test(n)).sort((a, b) => byVersion('-' + a, '-' + b)); } catch (e) { continue; }
+    for (const n of list) {
+      const base = path.join(r, 'claude-code', n);
+      const hit = [path.join(base, WIN ? 'claude.exe' : 'claude'), path.join(base, 'claude.app', 'Contents', 'MacOS', 'claude')].find(isFile);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+// → {bin, pre: [первые аргументы]} или null
 function findAgent(name) {
   if (!AGENT_BINS.has(name)) return null;
-  if (agentPath[name] && isFile(agentPath[name])) return agentPath[name];
+  if (agentPath[name] && [agentPath[name].bin, ...agentPath[name].pre].every(isFile)) return agentPath[name];
   const exe = WIN ? name + '.exe' : name;
   const home = os.homedir();
-  const dirs = String(process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
+  const dirs = pathDirs();
+  if (WIN && process.env.APPDATA) dirs.push(path.join(process.env.APPDATA, 'npm'));
   dirs.push(path.join(home, '.local', 'bin'), path.join(home, '.npm-global', 'bin'));
   if (!WIN) dirs.push('/usr/local/bin', '/opt/homebrew/bin');
   let found = dirs.map(d => path.join(d, exe)).find(isFile);
+  if (!found && WIN) {
+    for (const d of dirs) {
+      const shim = path.join(d, name + '.cmd'), hit = isFile(shim) && fromShim(shim);
+      if (hit) return agentPath[name] = hit;
+    }
+  }
   if (!found && AGENT_EXT[name]) {
     const [re, sub] = AGENT_EXT[name];
     for (const r of ['.vscode', '.vscode-insiders', '.cursor', '.windsurf', '.antigravity']) {
@@ -128,7 +171,9 @@ function findAgent(name) {
       if (found) break;
     }
   }
-  agentPath[name] = found || null;
+  if (!found && name === 'claude') found = desktopClaude(home);
+  if (!found && name === 'codex' && process.platform === 'darwin') found = ['/Applications/Codex.app/Contents/Resources/codex'].find(isFile);
+  agentPath[name] = found ? { bin: found, pre: [] } : null;
   return agentPath[name];
 }
 
@@ -208,9 +253,10 @@ const ops = {
   // 23.12 (0.1.10): агент компании напрямую, без оболочки. Ответ на операцию приходит, когда процесс завершился; вывод —
   // кусками exec_out; m.stdin — держать ввод открытым (agent_in), иначе ввод сразу закрыт.
   async agent_open(sid, m, c) {
-    const bin = findAgent(String(m.agent || ''));
-    if (!bin) return { code: 127, missing: true, out: '', err: '' };
+    const hit = findAgent(String(m.agent || ''));
+    if (!hit) return { code: 127, missing: true, out: '', err: '' };
     const args = (Array.isArray(m.args) ? m.args : []).slice(0, 60).map(a => String(a));
+    const bin = hit.bin; args.unshift(...hit.pre);
     c.procs = c.procs || new Map(); c.stdins = c.stdins || new Map();
     try {
       return await runProc(bin, args, rootOf(sid), Math.max(5, Math.min(Number(m.timeout) || 1800, 6 * 3600)),
@@ -597,4 +643,4 @@ async function directOp(o) {
   catch (e) { throw ioErr(e); }
 }
 
-module.exports = { init, state, add, setFolder, remove, shutdown, directOpen, directInput, directResize, directClose, directKillFor, directOp };
+module.exports = { init, state, add, setFolder, remove, shutdown, directOpen, directInput, directResize, directClose, directKillFor, directOp, findAgent };
