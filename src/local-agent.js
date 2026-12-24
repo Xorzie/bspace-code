@@ -16,6 +16,7 @@ const fsp = fs.promises;
 const path = require('path');
 const os = require('os');
 const crypto = require('crypto');
+const { StringDecoder } = require('string_decoder');
 const { spawn, execFileSync } = require('child_process');
 
 let pty = null;
@@ -78,6 +79,10 @@ function cmdShell() {
   return /\/(bash|zsh|sh)$/.test(sh) && fs.existsSync(sh) ? sh : findBash();
 }
 
+// Windows: bash из Git без login-профиля (0,12 с вместо 0,63 с, замер 23.12; PATH с grep / git он ставит и так).
+// macOS / Linux: приложение из меню не знает PATH человека — там профиль нужен.
+const shFlag = () => (WIN ? '-c' : '-lc');
+
 function describeShell() {
   const s = cmdShell();
   return s ? path.basename(s) : '';
@@ -85,6 +90,53 @@ function describeShell() {
 
 function env() {
   return { ...process.env, TERM: 'xterm-256color', CHERE_INVOKING: '1', GIT_TERMINAL_PROMPT: '0' };
+}
+
+// ---------------------------------------------------------------- агенты компаний без оболочки (23.12, 0.1.10)
+// Раньше каждый ход Claude Code шёл «bash --login → поиск папки → claude → ответ → выход»: ~10 с на «привет». Теперь
+// программа агента запускается напрямую, а процесс Claude Code живёт между сообщениями (stdin открыт) — ждём только модель.
+// Ищем только эти четыре программы: PATH, ~/.local/bin, npm и папки расширений VS Code и подобных (самая новая версия).
+const AGENT_BINS = new Set(['claude', 'codex', 'agy', 'qwen']);
+const AGENT_EXT = { claude: [/^anthropic\.claude-code-/, 'resources/native-binary'], codex: [/^openai\.chatgpt-/, 'bin'] };
+const agentPath = {};
+const isFile = p => { try { return fs.statSync(p).isFile(); } catch (e) { return false; } };
+const verOf = n => ((/-(\d+(?:\.\d+)+)/.exec(n) || [])[1] || '0').split('.').map(Number);
+const byVersion = (a, b) => { const x = verOf(a), y = verOf(b); for (let i = 0; i < 4; i++) if ((x[i] || 0) !== (y[i] || 0)) return (y[i] || 0) - (x[i] || 0); return 0; };
+
+function findAgent(name) {
+  if (!AGENT_BINS.has(name)) return null;
+  if (agentPath[name] && isFile(agentPath[name])) return agentPath[name];
+  const exe = WIN ? name + '.exe' : name;
+  const home = os.homedir();
+  const dirs = String(process.env.PATH || process.env.Path || '').split(path.delimiter).filter(Boolean);
+  dirs.push(path.join(home, '.local', 'bin'), path.join(home, '.npm-global', 'bin'));
+  if (!WIN) dirs.push('/usr/local/bin', '/opt/homebrew/bin');
+  let found = dirs.map(d => path.join(d, exe)).find(isFile);
+  if (!found && AGENT_EXT[name]) {
+    const [re, sub] = AGENT_EXT[name];
+    for (const r of ['.vscode', '.vscode-insiders', '.cursor', '.windsurf', '.antigravity']) {
+      const root = path.join(home, r, 'extensions');
+      let list = [];
+      try { list = fs.readdirSync(root).filter(n => re.test(n)).sort(byVersion); } catch (e) { continue; }
+      for (const n of list) {
+        const base = path.join(root, n, sub);
+        const cand = [path.join(base, exe)];
+        try { for (const d of fs.readdirSync(base)) cand.push(path.join(base, d, exe)); } catch (e) { /* нет папки */ }
+        found = cand.find(isFile);
+        if (found) break;
+      }
+      if (found) break;
+    }
+  }
+  agentPath[name] = found || null;
+  return agentPath[name];
+}
+
+function agentEnv() {
+  const e = env();
+  // приложение могли открыть из терминала самого Claude Code — его служебные переменные мешают новому процессу
+  for (const k of Object.keys(e)) if (k === 'CLAUDECODE' || /^CLAUDE_CODE_(ENTRYPOINT|SSE_PORT|SESSION|CHILD)/.test(k)) delete e[k];
+  return e;
 }
 
 // ---------------------------------------------------------------- пути: только внутри выбранной папки
@@ -149,9 +201,28 @@ const ops = {
     if (!sh) return { code: 127, out: '', err: 'Для команд на Windows нужен Git для Windows (в нём bash)' };
     c.procs = c.procs || new Map();
     try {
-      return await runProc(sh, ['-lc', String(m.cmd || '')], rootOf(sid), Math.max(5, Math.min(Number(m.timeout) || 120, 3600)),
+      return await runProc(sh, [shFlag(), String(m.cmd || '')], rootOf(sid), Math.max(5, Math.min(Number(m.timeout) || 120, 3600)),
         (k, d) => send(c, { op: 'exec_out', rid: m.id, k, d }), kill => c.procs.set(m.id, kill));
     } finally { c.procs.delete(m.id); }
+  },
+  // 23.12 (0.1.10): агент компании напрямую, без оболочки. Ответ на операцию приходит, когда процесс завершился; вывод —
+  // кусками exec_out; m.stdin — держать ввод открытым (agent_in), иначе ввод сразу закрыт.
+  async agent_open(sid, m, c) {
+    const bin = findAgent(String(m.agent || ''));
+    if (!bin) return { code: 127, missing: true, out: '', err: '' };
+    const args = (Array.isArray(m.args) ? m.args : []).slice(0, 60).map(a => String(a));
+    c.procs = c.procs || new Map(); c.stdins = c.stdins || new Map();
+    try {
+      return await runProc(bin, args, rootOf(sid), Math.max(5, Math.min(Number(m.timeout) || 1800, 6 * 3600)),
+        (k, d) => send(c, { op: 'exec_out', rid: m.id, k, d }), kill => c.procs.set(m.id, kill),
+        { env: agentEnv(), onStdin: s => { if (m.stdin) c.stdins.set(m.id, s); else s.end(); } });
+    } finally { c.procs.delete(m.id); c.stdins.delete(m.id); }
+  },
+  async agent_in(sid, m, c) {
+    const s = c.stdins && c.stdins.get(m.rid);
+    if (!s || s.destroyed) throw fail('gone', 'Агент уже завершился');
+    if (m.end) s.end(); else s.write(String(m.d || ''));
+    return {};
   },
   async exec_kill(sid, m, c) {
     const kill = c.procs && c.procs.get(m.rid);
@@ -317,16 +388,17 @@ const ops = {
 function runner(name, kind) {
   const ext = path.extname(name).toLowerCase();
   const q = WIN && kind !== 'bash' ? `"${name}"` : `'${name.replace(/'/g, `'\\''`)}'`;
-  const map = { '.py': WIN ? 'python' : 'python3', '.js': 'node', '.mjs': 'node', '.ts': 'npx tsx', '.sh': 'bash', '.rb': 'ruby', '.php': 'php', '.go': 'go run', '.ps1': 'powershell -File' };
+  const map = { '.py': WIN ? 'python' : 'python3', '.js': 'node', '.mjs': 'node', '.ts': 'npx tsx', '.sh': 'bash', '.rb': 'ruby', '.php': 'php', '.go': 'go run', '.ps1': 'powershell -ExecutionPolicy Bypass -File' };
   if (map[ext]) return `${map[ext]} ${q}`;
-  return WIN ? q : `./${name}`;
+  if (WIN && kind !== 'bash') return kind === 'cmd' ? `.\\${q}` : `& (Join-Path . '${name.replace(/'/g, "''")}')`;
+  return `./${q}`;
 }
 
-function runProc(file, args, cwd, timeoutSec, onChunk, onKill) {
+function runProc(file, args, cwd, timeoutSec, onChunk, onKill, opts = {}) {
   return new Promise((resolve) => {
     let out = '', err = '', done = false;
     let child;
-    try { child = spawn(file, args, { cwd, env: env(), windowsHide: true }); }
+    try { child = spawn(file, args, { cwd, env: opts.env || env(), windowsHide: true }); }
     catch (e) { resolve({ code: -1, out: '', err: String(e.message || e) }); return; }
     const kill = () => {
       if (WIN && child.pid) { try { execFileSync('taskkill', ['/pid', String(child.pid), '/T', '/F'], { windowsHide: true }); } catch (e) { /* уже нет */ } }
@@ -334,9 +406,13 @@ function runProc(file, args, cwd, timeoutSec, onChunk, onKill) {
     };
     const timer = setTimeout(() => { err += `\n[б.space] команда остановлена: дольше ${timeoutSec} с`; kill(); }, timeoutSec * 1000);
     if (onKill) onKill(kill);
+    child.stdin.on('error', () => { /* процесс закрыл ввод раньше */ });
+    if (opts.onStdin) opts.onStdin(child.stdin);
+    // кусок вывода может разрезать букву UTF-8 пополам — собираем её декодером, а не toString
+    const decOut = new StringDecoder('utf8'), decErr = new StringDecoder('utf8');
     // 20.12 (0.1.9): onChunk — вывод сразу по кускам (агенты компаний печатают ответ по ходу, а не в конце)
-    child.stdout.on('data', d => { const s = d.toString('utf8'); if (onChunk) onChunk('out', s); else if (out.length < MAX_OUT) out += s; });
-    child.stderr.on('data', d => { const s = d.toString('utf8'); if (onChunk) onChunk('err', s); else if (err.length < MAX_OUT) err += s; });
+    child.stdout.on('data', d => { const s = decOut.write(d); if (onChunk) onChunk('out', s); else if (out.length < MAX_OUT) out += s; });
+    child.stderr.on('data', d => { const s = decErr.write(d); if (onChunk) onChunk('err', s); else if (err.length < MAX_OUT) err += s; });
     child.on('error', e => { if (!done) { done = true; clearTimeout(timer); resolve({ code: -1, out, err: err + String(e.message || e) }); } });
     child.on('close', code => { if (!done) { done = true; clearTimeout(timer); resolve({ code: code == null ? -1 : code, out, err }); } });
   });
@@ -347,7 +423,7 @@ async function runShell(root, cmd, timeoutSec) {
   if (!sh) {
     return { code: 127, out: '', err: 'Для команд на Windows нужен Git для Windows (в нём bash): https://git-scm.com/download/win — установите и перезапустите б.space code' };
   }
-  return runProc(sh, ['-lc', cmd], root, Math.max(5, Math.min(timeoutSec, 3600)));
+  return runProc(sh, [shFlag(), cmd], root, Math.max(5, Math.min(timeoutSec, 3600)));
 }
 
 // ---------------------------------------------------------------- соединение с сайтом
@@ -404,6 +480,7 @@ function connect(sid) {
     if (c.ws !== ws) return;               // это уже старое соединение
     clearInterval(c.ping);
     killTerms(c);
+    for (const kill of (c.procs || new Map()).values()) kill();      // связь оборвалась — агенты без сайта не остаются
     if (ev.code === 4401) { c.state = 'auth'; c.error = c.error || 'Ключ компьютера не подошёл — подключите его заново из IDE'; changed(); return; }
     if (ev.code === 4402) { c.state = 'sub'; c.error = c.error || 'Подписка «Локальная разработка» не действует'; changed(); c.timer = setTimeout(() => connect(sid), 10 * 60 * 1000); return; }
     c.state = 'offline';
@@ -474,7 +551,7 @@ function remove(sid) {
 }
 
 function shutdown() {
-  for (const c of Object.values(conns)) { killTerms(c); try { c.ws.close(); } catch (e) { /* уже */ } }
+  for (const c of Object.values(conns)) { for (const kill of (c.procs || new Map()).values()) kill(); killTerms(c); try { c.ws.close(); } catch (e) { /* уже */ } }
   for (const tid of [...direct.terms.keys()]) directClose(tid);
 }
 
