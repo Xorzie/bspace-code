@@ -79,6 +79,9 @@ const config = {
   mac: {
     target: [{ target: 'dmg', arch: ['universal'] }],
     category: 'public.app-category.developer-tools',
+    // 25.12: Live-агент — без этих строк macOS закрывает приложение при первом обращении к микрофону
+    extendInfo: ru ? { NSMicrophoneUsageDescription: 'Live-агент слышит вас, пока он включён. Речь распознаётся на этом компьютере.', NSScreenCaptureUsageDescription: 'Live-агент смотрит на экран, пока вы это разрешаете.' }
+      : { NSMicrophoneUsageDescription: 'The Live agent hears you while it is on. Speech is recognised on this computer.', NSScreenCaptureUsageDescription: 'The Live agent looks at the screen while you allow it.' },
     // В обе половины universal попадают ОБА готовых pty.node (darwin-x64 и darwin-arm64) — одинаковые файлы, берём из x64
     x64ArchFiles: '**/node_modules/@lydell/node-pty-darwin-*/**',
     artifactName: `${brand.artifactName}-\${version}-mac.\${ext}`,

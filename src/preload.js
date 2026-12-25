@@ -38,6 +38,17 @@ contextBridge.exposeInMainWorld('bcode', {
     flushSync: (list) => ipcRenderer.sendSync('bcode:bk-flush-sync', list),
     onFlush: (cb) => { if (typeof cb === 'function') ipcRenderer.on('bcode:bk-flush', () => cb()); },
   },
+  // 25.12 (0.1.12): Live-агент — голос и экран (live/)
+  live: {
+    state: () => ipcRenderer.invoke('bcode:live-state'),
+    install: () => ipcRenderer.invoke('bcode:live-install'),
+    cancel: () => ipcRenderer.invoke('bcode:live-cancel'),
+    start: () => ipcRenderer.invoke('bcode:live-start'),
+    stop: () => ipcRenderer.invoke('bcode:live-stop'),
+    set: (o) => ipcRenderer.invoke('bcode:live-set', o),
+    remove: () => ipcRenderer.invoke('bcode:live-remove'),
+    onChange: (cb) => { if (typeof cb === 'function') ipcRenderer.on('bcode:live-changed', () => cb()); },
+  },
   // Локальное автодополнение кода (модель на этом компьютере, local-complete.js)
   localComplete: {
     state: () => ipcRenderer.invoke('bcode:lc-state'),

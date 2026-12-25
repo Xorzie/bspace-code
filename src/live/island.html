@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Live</title><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+html, body { height: 100%; margin: 0; overflow: hidden; background: transparent; font: 600 13px/1 "Segoe UI", system-ui, sans-serif; user-select: none; }
+body { display: grid; place-items: center; }
+#i { display: flex; align-items: center; gap: 9px; height: 34px; box-sizing: border-box; padding: 0 5px 0 13px; border-radius: 17px; background: rgba(20,20,22,.94); color: #f4f4f5; border: 1px solid rgba(255,255,255,.12); box-shadow: 0 3px 10px rgba(0,0,0,.35);
+  white-space: nowrap; cursor: grab; -webkit-app-region: drag; }
+.dot { width: 8px; height: 8px; border-radius: 50%; background: #ffb048; animation: beat 1.8s ease-in-out infinite; }
+.real .dot { background: #ff6b5e; }
+button { -webkit-app-region: no-drag; font: inherit; color: inherit; border: 0; cursor: pointer; height: 24px; border-radius: 12px; background: rgba(255,255,255,.1); }
+button:hover { background: rgba(255,255,255,.2); }
+#t { padding-bottom: 2px; } #stop { padding: 0 11px 2px; }        /* у Segoe UI буквы сидят ниже середины строки */
+ #min { width: 24px; padding: 0; background: none; color: #a1a1aa; display: grid; place-items: center; }
+#min:hover { background: rgba(255,255,255,.12); color: #fff; }
+/* свёрнут: точка, щелчок разворачивает; тянуть можно за край */
+#open { display: none; width: 22px; height: 22px; border-radius: 50%; padding: 0; background: none; place-items: center; }
+.small #i { padding: 0 5px; gap: 0; } .small #i > :not(#open) { display: none; } .small #open { display: grid; }
+@keyframes beat { 50% { opacity: .35; } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+</style></head><body><div id="i"><span class="dot"></span><span id="t"></span><button id="stop" title="Ctrl+Alt+S">Стоп</button><button id="min" title="Свернуть"><svg width="10" height="10" viewBox="0 0 10 10"><path d="M1 5h8" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg></button><button id="open" title="Развернуть"><span class="dot"></span></button></div>
+<script>
+const $ = (id) => document.getElementById(id), size = () => { const r = $('i').getBoundingClientRect(); window.live.send({ op: 'island-size', w: Math.ceil(r.width) + 16, h: Math.ceil(r.height) + 16 }); };
+const small = (on, tell) => { document.body.classList.toggle('small', on); size(); if (tell) window.live.send({ op: 'island-min', on }); };
+$('stop').onclick = () => window.live.send({ op: 'stop' });
+$('min').onclick = () => small(true, true);
+$('open').onclick = () => small(false, true);
+window.live.on((m) => { if (m.t !== 'island') return; $('t').textContent = m.text; document.body.classList.toggle('real', !!m.real); small(!!m.min); });
+window.live.send({ op: 'island-ready' });
+</script></body></html>

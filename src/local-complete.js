@@ -66,7 +66,7 @@ function engineReady(m) { return !!findServer(engineDir(m)) && fs.existsSync(pat
 function modelReady(mm) { return fs.existsSync(modelPath(mm) + '.ok'); }
 
 // --- загрузка с проверкой SHA-256; продолжается с места обрыва (Range), если файл уже частично скачан ---
-async function download(url, dest, size, sha, onBytes) {
+async function download(url, dest, size, sha, onBytes, cancelled = () => st.job && st.job.cancel) {
   fs.mkdirSync(path.dirname(dest), { recursive: true });
   const part = dest + '.part';
   let have = 0;
@@ -81,7 +81,7 @@ async function download(url, dest, size, sha, onBytes) {
     const reader = r.body.getReader();
     try {
       for (;;) {
-        if (st.job && st.job.cancel) throw new Error('cancelled');
+        if (cancelled()) throw new Error('cancelled');
         const { done, value } = await reader.read();
         if (done) break;
         if (!out.write(Buffer.from(value))) await new Promise(res => out.once('drain', res));
@@ -294,4 +294,4 @@ async function remove() {
 // site — откуда качать движок и модель (/download/ai/…): боевой сайт бренда, даже если окно открыто на копии сайта
 function init(site) { SITE = site; loadCfg(); app.on('before-quit', stop); }
 
-module.exports = { init, state, install, setOptions, complete, cancel, remove, stop };
+module.exports = { download, extract, init, state, install, setOptions, complete, cancel, remove, stop };

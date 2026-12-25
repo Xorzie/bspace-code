@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="ru"><head><meta charset="utf-8"><title>Live</title><meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<style>
+html, body { height: 100%; margin: 0; overflow: hidden; background: transparent; }
+body::before { content: ""; position: absolute; inset: 0; border: 3px solid rgba(255,176,72,.95); box-shadow: inset 0 0 26px rgba(255,150,40,.4); animation: on .25s; transition: opacity .7s; }
+body.calm::before { opacity: 0; }
+#c { position: absolute; left: 0; top: 0; opacity: 0; transition: transform .22s ease-out, opacity .15s; filter: drop-shadow(0 2px 4px rgba(0,0,0,.45)); }
+@keyframes on { from { opacity: 0; } }
+@media (prefers-reduced-motion: reduce) { * { animation: none !important; } }
+</style></head><body>
+<svg id="c" width="26" height="30" viewBox="0 0 26 30"><path d="M3 2l19 15-9 1.6L17.6 28l-4.4 2-4.4-9.6L3 26z" fill="#ffb048" stroke="#3a2503" stroke-width="1.6" stroke-linejoin="round"/></svg>
+<script>// рамка — только в начале, на три секунды; дальше о работе напоминает островок (island.html)
+let calm = 0; function flash(own) { document.body.classList.remove('calm'); clearTimeout(calm); calm = setTimeout(() => document.body.classList.add('calm'), 3000); c.style.display = own ? '' : 'none'; }
+const c = document.getElementById('c'); let at = null; function go(x, y) { if (!at) { c.style.transition = 'none'; c.style.transform = `translate(${innerWidth / 2}px, ${innerHeight / 2}px)`; c.getBoundingClientRect(); c.style.transition = ''; } at = [x, y]; c.style.opacity = 1; c.style.transform = `translate(${x - 3}px, ${y - 2}px)`; }
+flash(true);</script></body></html>

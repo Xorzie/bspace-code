@@ -31,7 +31,7 @@ if (!app.requestSingleInstanceLock()) {
   app.quit();
 } else {
   app.on('second-instance', (_event, argv) => {
-    const win = BrowserWindow.getAllWindows()[0];
+    const win = mainWin;
     if (win) {
       if (win.isMinimized()) win.restore();
       win.focus();
@@ -46,7 +46,7 @@ app.setAsDefaultProtocolClient(brand.protocol);
 let pendingLink = null;
 app.on('open-url', (event, link) => {
   event.preventDefault();
-  const win = BrowserWindow.getAllWindows()[0];
+  const win = mainWin;
   if (!win) { pendingLink = link; return; }
   if (win.isMinimized()) win.restore();
   win.focus();
@@ -129,9 +129,10 @@ function appIcon() {
   return process.platform === 'win32' && fs.existsSync(win) ? win : path.join(__dirname, 'icon.png');
 }
 
+let mainWin = null;                                // окно сайта (кроме него бывают окна обновления и кружок Live)
 function createWindow() {
   const st = readState();
-  const win = new BrowserWindow({
+  const win = mainWin = new BrowserWindow({
     width: st.width || 1400, height: st.height || 900, x: st.x, y: st.y, minWidth: 760, minHeight: 500,
     title: brand.productName, backgroundColor: brand.background, show: false,
     icon: appIcon(),
@@ -301,6 +302,20 @@ ipcMain.handle('bcode:lc-remove', (event) => fromSite(event) ? localComplete.rem
 ipcMain.handle('bcode:lc-complete', (event, req) => fromSite(event) && req && typeof req === 'object'
   ? localComplete.complete(req).catch(e => ({ text: '', error: String(e.message || e) })) : { text: '' });
 
+// 25.12 (0.1.12): Live-агент — голос и экран (live/index.js). Окно сайта только включает, выключает и настраивает его
+const live = require('./live');
+const liveCall = (name, fn) => ipcMain.handle(`bcode:live-${name}`, async (event, o) => {
+  if (!fromSite(event)) return null;
+  try { return await fn(o); } catch (e) { return { error: String(e.message || e) }; }
+});
+liveCall('state', () => live.state());
+liveCall('install', () => { live.install(); return true; });
+liveCall('cancel', () => live.cancel());
+liveCall('start', () => live.start());
+liveCall('stop', () => live.stop());
+liveCall('set', (o) => live.set(o && typeof o === 'object' ? o : {}));
+liveCall('remove', () => live.remove());
+
 // 20.12 (0.1.8): резервные копии несохранённых файлов IDE (backups.js)
 const backups = require('./backups');
 ipcMain.handle('bcode:bk-put', (event, x) => fromSite(event) ? backups.apply(x) : false);
@@ -327,13 +342,17 @@ app.whenReady().then(() => {
   localAgent.init(app.getVersion(), () => {
     for (const w of BrowserWindow.getAllWindows()) { try { w.webContents.send('bcode:la-changed'); } catch (e) { /* закрыто */ } }
   });
+  live.init({ brand, site: SITE, download: process.env.BCODE_DL_SITE || brand.site, mainWindow: () => mainWin && !mainWin.isDestroyed() ? mainWin : null,
+    changed: () => { if (mainWin && !mainWin.isDestroyed()) mainWin.webContents.send('bcode:live-changed'); } });
   // меню перестраиваем при смене состояния обновлений (не чаще раза в секунду — проценты загрузки)
   updater.init(brand.site, brand.lang === 'ru', () => { if (!menuTimer) menuTimer = setTimeout(() => { menuTimer = null; setupMenu(); }, 1000); });
   setupSession();
   setupMenu();
   createWindow();
-  app.on('activate', () => { if (!BrowserWindow.getAllWindows().length) createWindow(); });
+  app.on('activate', () => { if (!mainWin || mainWin.isDestroyed()) createWindow(); });
 });
 
+// закрыли главное окно — кружок Live без него не остаётся (иначе приложение не закрылось бы)
+app.on('browser-window-created', (_e, w) => w.on('closed', () => { if (w === mainWin) { mainWin = null; live.stop(); } }));
 app.on('window-all-closed', () => { if (process.platform !== 'darwin') app.quit(); });
 app.on('before-quit', () => { try { localAgent.shutdown(); } catch (e) { /* уже */ } });
