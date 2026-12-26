@@ -1,21 +1,23 @@
 // Live-агент: слух и голос. Отдельный процесс (utilityProcess), чтобы окна не подвисали. Всё — на компьютере человека, без сети.
 // Рабочая папка — папка моделей: пути к ним латиницей и короткие (в имени пользователя или приложения бывает кириллица).
-//   → { op: init | audio { at, samples } | say { id, text, lang, sid, speed } | hush }
-//   ← { t: ready | speech | quiet | phrase {…} | audio { id, samples, rate } | nothing { id } | error }
+//   → { op: init | audio { at, samples } | ear { onlyMe, own, learn } | say { id, text, lang, sid, speed } | hush }
+//   ← { t: ready | speech | quiet | phrase {…} | voice { own, how } — голос хозяина запомнен | audio { id, samples, rate } | nothing { id } | error }
 'use strict';
 
+const { Ear } = require('./hear');
 const port = process.parentPort;
 const RATE = 16000;
-let s, vad, rec, tts, who, tagger, heard = false, total = 0, lastAt = 0, sayGen = 0, queue = Promise.resolve();
+let s, vad, rec, tts, who, tagger, sayGen = 0, queue = Promise.resolve();
 const voices = [];                        // голоса этого разговора: { v, n }
 const send = (m) => port.postMessage(m);
 
-function init({ enginePath, threads, quiet }) {
+function init({ enginePath, threads, quiet, ear: e }) {
   s = require(enginePath);
   const provider = 'cpu', debug = 0;
   vad = new s.Vad({ sileroVad: { model: 'vad.onnx', threshold: 0.5, minSpeechDuration: 0.25, minSilenceDuration: quiet || 0.6, maxSpeechDuration: 20, windowSize: 512 }, sampleRate: RATE, numThreads: 1, provider, debug }, 60);
   rec = new s.OfflineRecognizer({ featConfig: { sampleRate: RATE, featureDim: 64 }, decodingMethod: 'greedy_search', modelConfig: {
     transducer: { encoder: 'asr/encoder.int8.onnx', decoder: 'asr/decoder.onnx', joiner: 'asr/joiner.onnx' }, tokens: 'asr/tokens.txt', modelType: 'nemo_transducer', numThreads: threads, provider, debug } });
+  if (e) ear.set(e);
   send({ t: 'ready' });                    // слушать уже можно — голос догрузится за время первой фразы
   tts = new s.OfflineTts({ maxNumSentences: 1, model: { numThreads: threads, provider, debug, supertonic: {
     durationPredictor: 'tts/duration_predictor.int8.onnx', textEncoder: 'tts/text_encoder.int8.onnx', vectorEstimator: 'tts/vector_estimator.int8.onnx',
@@ -26,13 +28,17 @@ function init({ enginePath, threads, quiet }) {
   } catch (e) { send({ t: 'note', text: String(e.message || e) }); }
 }
 
-function speaker(samples) {
-  if (!who || samples.length < RATE) return voices.length === 1 ? 1 : 0;      // короткое «да» по голосу не узнать
+function embed(samples) {
+  if (!who) return null;
   const st = who.createStream();
   st.acceptWaveform({ samples, sampleRate: RATE });
   st.inputFinished();
-  if (!who.isReady(st)) return 0;
-  const v = who.compute(st, false), len = Math.hypot(...v);
+  return who.isReady(st) ? who.compute(st, false) : null;
+}
+function speaker(samples) {
+  if (!who || samples.length < RATE) return voices.length === 1 ? 1 : 0;      // короткое «да» по голосу не узнать
+  const v = embed(samples), len = v && Math.hypot(...v);
+  if (!v) return 0;
   let best = 0, score = 0.45;
   voices.forEach((x, i) => { const c = x.v.reduce((n, a, k) => n + a * v[k], 0) / (len * Math.hypot(...x.v)); if (c > score) { score = c; best = i + 1; } });
   if (!best) { if (voices.length >= 6) return 0; voices.push({ v: Array.from(v), n: 1 }); return voices.length; }
@@ -52,24 +58,9 @@ function sound(samples) {
   return hit ? SOUNDS.find(([r]) => r.test(hit.name))[1] : '';
 }
 
-function audio({ at, samples }) {
-  total += samples.length;
-  lastAt = at + samples.length / RATE * 1000;
-  vad.acceptWaveform(samples);
-  const now = vad.isDetected();
-  if (now && !heard) { heard = true; send({ t: 'speech' }); }
-  while (!vad.isEmpty()) {
-    const seg = vad.front(false);
-    vad.pop();
-    const st = rec.createStream();
-    st.acceptWaveform({ samples: seg.samples, sampleRate: RATE });
-    rec.decode(st);
-    const r = rec.getResult(st), said = !!(r.text || '').trim();
-    send({ t: 'phrase', at: lastAt - (total - seg.start) / RATE * 1000, tokens: said ? r.tokens : [], times: said ? r.timestamps : [],
-      who: said ? speaker(seg.samples) : 0, sound: said ? sound(seg.samples) : '' });
-  }
-  if (!now && heard) { heard = false; send({ t: 'quiet' }); }
-}
+const ear = new Ear({ out: send, embed, person: speaker, sound,
+  detect: (x) => { vad.acceptWaveform(x); while (!vad.isEmpty()) vad.pop(); return vad.isDetected(); },       // нарезку на фразы делает hear.js: ей важно, чей голос
+  words: (x) => { const st = rec.createStream(); st.acceptWaveform({ samples: x, sampleRate: RATE }); rec.decode(st); const r = rec.getResult(st); return (r.text || '').trim() ? { tokens: r.tokens, times: r.timestamps } : { tokens: [] }; } });
 
 // Пауза после фразы — по знаку в её конце (25.12, Илья: «паузы после знаков»). Тишину по краям, которую добавил синтез, убираем: своя ровнее
 const PAUSE = [[/…\W*$/, 0.55], [/\?\W*$/, 0.45], [/!\W*$/, 0.4], [/\.\W*$/, 0.36], [/[:;—–]\W*$/, 0.26], [/,\W*$/, 0.18]];
@@ -100,7 +91,8 @@ function say({ id, text, lang, sid, speed, first }) {
 port.on('message', ({ data }) => {
   try {
     if (data.op === 'init') init(data);
-    else if (data.op === 'audio') audio(data);
+    else if (data.op === 'audio') ear.audio(data);
+    else if (data.op === 'ear') ear.set(data);
     else if (data.op === 'say') say(data);
     else if (data.op === 'hush') sayGen++;
   } catch (e) { send({ t: 'error', text: String(e.message || e), fatal: data.op === 'init' }); }

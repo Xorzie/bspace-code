@@ -75,19 +75,20 @@ function play({ id, samples, rate, more }) {        // more — у этой фр
 function shut() { const p = playing; playing = []; tail = 0; p.forEach(n => { try { n.stop(); } catch (e) { /* уже */ } }); volume(1); }
 function volume(v) { if (out) gain.gain.setTargetAtTime(v, out.currentTime, .05); }
 
-// --- микрофон: 16 кГц кусочками по 64 мс; эхо собственного голоса убирает сам Chromium ---
+// --- микрофон: 16 кГц кусочками по 64 мс; эхо собственного голоса убирает сам Chromium. Автоусиление выключено (26.12): в паузах оно
+// поднимало тихий фон до громкости хозяина, и Live слышал чужой эфир. Тихий микрофон усиливает hear.js ---
 const WORKLET = `registerProcessor('mic',class extends AudioWorkletProcessor{constructor(){super();this.b=new Float32Array(1024);this.n=0}process(i){const x=i[0][0];if(x)for(let k=0;k<x.length;k++){this.b[this.n++]=x[k];if(this.n===1024){this.port.postMessage(this.b.slice());this.n=0}}return true}})`;
 let mic = null;
 async function startMic() {
   try {
-    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true, channelCount: 1 } });
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: false, channelCount: 1 } });
     const c = new AudioContext({ sampleRate: 16000 });
     await c.audioWorklet.addModule(URL.createObjectURL(new Blob([WORKLET], { type: 'text/javascript' })));
     const node = new AudioWorkletNode(c, 'mic');
     c.createMediaStreamSource(stream).connect(node);
     node.port.onmessage = ({ data }) => {
       let e = 0; for (const x of data) e += x * x;
-      micLevel = micLevel * .6 + Math.min(1, Math.sqrt(e / data.length) * 7) * .4;
+      micLevel = micLevel * .6 + Math.min(1, Math.sqrt(e / data.length) * 14) * .4;
       if (!muted) send({ op: 'audio', at: Date.now() - 64, samples: data });
     };
     stream.getTracks()[0].onended = () => { mic = null; caption('Микрофон отключился. Подключите его — продолжим', 'err'); setTimeout(startMic, 3000); };
@@ -198,7 +199,9 @@ window.live.on((m) => {
     });
     $('b-screen').className = opts.screen ? '' : 'off'; $('b-screen').dataset.tip = opts.screen ? 'Экран: видит. Нажмите — не смотреть' : 'Экран: не видит. Нажмите — показать';
     if (mic && (was.screen !== opts.screen || was.display !== opts.display)) { screenOn(false); screenOn(opts.screen); }
-  } else if (m.t === 'heard') caption(m.text, 'me');
+  } else if (m.t === 'learned') toast('Запомнил ваш голос. Чужую речь рядом буду пропускать.');
+  else if (m.t === 'learn') toast('Скажите несколько фраз — запомню ваш голос.');
+  else if (m.t === 'heard') caption(m.text, 'me');
   else if (m.t === 'said') { row('me', esc(m.text)); $('cap').hidden = true; }
   else if (m.t === 'd') { if (!ans) ans = { voice: '', chat: '', el: null }; ans[m.ch] += m.x; drawAnswer(); if (m.ch === 'voice') caption(ans.voice.replace(/\u0301/g, '').trim()); else if (!open && ans.chat.trim().length > 3) panel(true); }
   else if (m.t === 'answered') { if (ans && ans.el) ans = { voice: '', chat: '', el: null }; }
@@ -235,8 +238,19 @@ window.live.on((m) => {
 });
 
 // --- мышь: окно прозрачное, клики ловят только видимые части ---
-let over = null, drag = null, px = 0, py = 0;
-function hit() { const e = document.elementFromPoint(px, py); let on = !!drag || !!(e && e.closest('[data-hit]')); if (on && e && e.id === 'orb') on = Math.hypot(px - (innerWidth - 62), py - (innerHeight - 62)) < 44; if (on !== over) { over = on; send({ op: 'mouse', on }); } $('dock').classList.toggle('hover', !drag && on && !!(e && e.closest('#dock'))); }
+// Кнопки открываются с кружка, а дальше держатся, пока курсор где угодно на полоске с ними или только что ушёл с неё (26.12: раньше они
+// гасли на полпути от кружка, и нажать их было нельзя)
+let over = null, drag = null, px = 0, py = 0, near = false, awayTimer = 0;
+function dock(on) {
+  if (on) { clearTimeout(awayTimer); awayTimer = 0; near = true; } else if (near && !awayTimer) awayTimer = setTimeout(() => { awayTimer = 0; near = false; hit(); }, 350);
+  $('dock').classList.toggle('hover', !drag && near);
+}
+function hit() { const e = document.elementFromPoint(px, py); let on = !!drag || !!(e && e.closest('[data-hit]')); const onOrb = Math.hypot(px - (innerWidth - 62), py - (innerHeight - 62)) < 46, b = $('bar').getBoundingClientRect();
+  const row = near && px > b.left - 8 && px < innerWidth && py > b.top - 14 && py < b.bottom + 14;        // полоска кнопок вместе с дорогой к ней от кружка
+  if (on && e && e.closest('#dock')) on = !!drag || onOrb || row; else on = on || row;
+  dock(!drag && (onOrb || row));
+  if (on !== over) { over = on; send({ op: 'mouse', on }); }
+}
 addEventListener('mousemove', (e) => { px = e.clientX; py = e.clientY; hit(); });
 document.addEventListener('mouseleave', () => { px = py = -1; hit(); });
 $('orb').addEventListener('pointerdown', (e) => { if (e.button) return; $('orb').setPointerCapture(e.pointerId); drag = { x: e.screenX, y: e.screenY, moved: false }; send({ op: 'drag', on: true }); });

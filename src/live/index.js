@@ -18,7 +18,7 @@ const { Talk } = require('./talk');
 
 const W = 400, H = 620;                       // окно с запасом под панель; пустые места прозрачны и пропускают клики
 const VOICES = ['gemini-lite', 'gemini', 'eleven', 'qwen', 'pc'];      // pc — голос на компьютере, бесплатно
-const DEFAULTS = { voice: true, speaker: 'gemini-lite', sid: 6, speed: 1.05, pause: 5, maxSpeech: 6, keep: 30, terms: [], screen: true, model: '', effort: '', expert: true, control: false, mode: 'auto', fast: false, display: 0, x: null, y: null };
+const DEFAULTS = { voice: true, speaker: 'gemini-lite', sid: 6, speed: 1.05, pause: 5, maxSpeech: 6, keep: 30, terms: [], onlyMe: true, screen: true, model: '', effort: '', expert: true, control: false, mode: 'auto', fast: false, display: 0, x: null, y: null };
 const MODES = ['ask', 'edits', 'plan', 'auto'];       // режимы агента, как в IDE: «Авто» — сам, об опасном спросит
 let SITE = '', DL = '', brand = null, changed = () => {}, mainWindow = () => null;
 const CAN_CONTROL = process.platform === 'win32';      // мышь и клавиатура — пока только Windows (input.js)
@@ -79,7 +79,7 @@ async function state() {
   try { m = await getManifest(); } catch (e) { /* нет сети и ничего не скачано */ }
   const all = m ? parts(m) : [];
   return { phase, supported: !m || !!all[0], installed: !!m && !!all[0] && all.every(has), size: all.filter(p => p && !has(p)).reduce((n, p) => n + p.size, 0),
-    job: job && !job.done ? { got: job.got, total: job.total } : null, error: lastError, opts, voices: 10, control: CAN_CONTROL,
+    job: job && !job.done ? { got: job.got, total: job.total } : null, error: lastError, opts, knows: fs.existsSync(file('voice.json')), voices: 10, control: CAN_CONTROL,
     displays: screen.getAllDisplays().map((d, i) => ({ id: d.id, name: d.label || `${i + 1}`, w: d.size.width * d.scaleFactor | 0, h: d.size.height * d.scaleFactor | 0 })) };
 }
 
@@ -346,13 +346,14 @@ function openWindow() {
 function startEngine() {
   const e = utilityProcess.fork(path.join(__dirname, 'engine.js'), [], { cwd: dir(), serviceName: 'bspace-live', stdio: 'ignore' });
   engine = e;
-  e.postMessage({ op: 'init', enginePath: path.join(dir(), 'node_modules', 'sherpa-onnx-node'), threads: Math.max(2, Math.min(4, os.cpus().length >> 1)) });
+  e.postMessage({ op: 'init', ear: { onlyMe: opts.onlyMe, own: readJson(file('voice.json'), null) }, enginePath: path.join(dir(), 'node_modules', 'sherpa-onnx-node'), threads: Math.max(2, Math.min(4, os.cpus().length >> 1)) });
   e.on('message', (m) => {
     if (engine !== e) return;
     if (m.t === 'ready') { phase = 'on'; ui({ t: 'on' }); talk.idle(); changed(); }
     else if (m.t === 'speech') talk.onSpeech();
     else if (m.t === 'quiet') talk.onQuiet();
     else if (m.t === 'phrase') talk.onPhrase(m);
+    else if (m.t === 'voice') { writeJson(file('voice.json'), m.own); if (m.how === 'learned') { ui({ t: 'learned' }); changed(); } }      // голос хозяина — только на этом компьютере
     else if (m.t === 'audio') { if (talk) talk.onAudio(m); }
     else if (m.t === 'nothing') talk.onPlayed(m.id);
     else if (m.t === 'error') { console.error('[Live]', m.text); if (m.fatal) fail(`Не запустилось распознавание: ${m.text}`); }
@@ -408,7 +409,7 @@ function stop() {
 
 function set(o) {
   const n = (v, a, b, d) => (Number.isFinite(+v) ? Math.min(b, Math.max(a, +v)) : d);
-  for (const k of ['voice', 'screen', 'fast', 'expert', 'control']) if (typeof o[k] === 'boolean') opts[k] = o[k];
+  for (const k of ['voice', 'screen', 'fast', 'expert', 'control', 'onlyMe']) if (typeof o[k] === 'boolean') opts[k] = o[k];
   if (MODES.includes(o.mode)) opts.mode = o.mode;
   if (VOICES.includes(o.speaker)) { opts.speaker = o.speaker; cloud.said = false; }
   if ('pause' in o) opts.pause = n(o.pause, 1, 10, 5);
@@ -420,6 +421,8 @@ function set(o) {
   if (typeof o.model === 'string') { opts.model = o.model.slice(0, 200); if (talk) talk.model = ''; }
   if (typeof o.effort === 'string') opts.effort = /^[a-z]{0,10}$/.test(o.effort) ? o.effort : '';
   if (Array.isArray(o.terms)) opts.terms = o.terms.map(t => String(t).trim().slice(0, 80)).filter(Boolean).slice(0, 200);
+  if (o.learn) { fs.rmSync(file('voice.json'), { force: true }); ui({ t: 'learn' }); }
+  if (engine && ('onlyMe' in o || o.learn)) engine.postMessage({ op: 'ear', onlyMe: opts.onlyMe, learn: !!o.learn });
   if (!opts.control && control) control.halt('off');
   if (talk && 'screen' in o) {
     if (opts.screen && !frames) frames = newFrames(); else if (!opts.screen && frames) { frames.clear(); dropFrames(); }

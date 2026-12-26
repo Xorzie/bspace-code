@@ -12,7 +12,12 @@ const TERMS = {
   'пакадж джейсон': 'package.json', 'джейсон': 'JSON', 'ридми': 'README', 'тайпскрипт': 'TypeScript', 'джаваскрипт': 'JavaScript',
   'фаст апи': 'FastAPI', 'фастапи': 'FastAPI', 'постгрес': 'PostgreSQL', 'эскьюлайт': 'SQLite', 'вебсокет': 'WebSocket', 'вэбсокет': 'WebSocket',
   'локалхост': 'localhost', 'кубернетис': 'Kubernetes', 'кубернетес': 'Kubernetes', 'эс эс аш': 'SSH', 'си эс эс': 'CSS', 'эйч ти эм эль': 'HTML',
+  'б спейс': 'б.space', 'бэ спейс': 'б.space', 'бе спейс': 'б.space', 'би спейс': 'б.space', 'бэк спейс': 'б.space', 'бек спейс': 'б.space', 'бэйс спейс': 'б.space', 'бейс спейс': 'б.space', 'b space': 'б.space',
 };
+// «б.space» распознавание пишет как «бэкспейс», «BSpace», «бэйс» (26.12, Илья). Клавишу Backspace не трогаем: «нажми бэкспейс»
+const BRAND = /(?<![\p{L}\p{N}.])(?:(?:б|бэ|бе|би|b|be|bee)[\s.-]{0,2}(?:sp[ae]ce|сп[еэ]йс)|б[эе]к[\s-]?сп[еэ]йс|back[\s-]?space|б[эе]йс(?:[\s-]?сп[еэ]йс)?|base[\s-]?space)(?:а|у|ом|е)?(?![\p{L}\p{N}])/giu;
+const KEY = /(?:наж|клавиш|кнопк|зажм|press|hit|key|дат[аы]|data)[\p{L}]*(?:\s+(?:на|the|клавишу|кнопку))?\s+$/iu;
+const brand = (text) => text.replace(BRAND, (m, at) => (KEY.test(text.slice(0, at)) ? m : 'б.space'));
 const esc = (s) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 let rx = null, rxKey = '';
 function dict(own) {
@@ -27,7 +32,7 @@ function terms(text, own) {
   const map = dict(own);
   const key = [...map.keys()].join('|');
   if (key !== rxKey) { rxKey = key; rx = new RegExp(`(?<![\\p{L}\\p{N}])(${[...map.keys()].sort((a, b) => b.length - a.length).map(esc).join('|')})(?![\\p{L}\\p{N}])`, 'giu'); }
-  return text.replace(rx, (m) => map.get(m.toLowerCase()) || m);
+  return brand(text.replace(rx, (m) => map.get(m.toLowerCase()) || m));
 }
 
 // words: [{ w, …}] → те же объекты без «эм» и повторов («надо надо сделать», «давай сде… давай сделаем» не трогаем — смысл)
@@ -88,4 +93,4 @@ class Phrases {
 }
 const lang = (s) => /[а-яё]/i.test(s) ? 'ru' : 'en';
 
-module.exports = { clean, terms, join, toWords, Phrases, lang, bare };
+module.exports = { clean, brand, terms, join, toWords, Phrases, lang, bare };
