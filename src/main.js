@@ -5,7 +5,7 @@
 // позволено делать на ПК, — только через preload.js (window.bcode) и проверки здесь.
 'use strict';
 
-const { app, BrowserWindow, Menu, shell, session, ipcMain, dialog, nativeTheme } = require('electron');
+const { app, BrowserWindow, Menu, shell, session, ipcMain, dialog, nativeTheme, systemPreferences } = require('electron');
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -195,10 +195,14 @@ function createWindow() {
 
 function setupSession() {
   const ses = session.fromPartition(`persist:${brand.id}`);
-  // Разрешения страницам: буфер обмена и уведомления — только нашему сайту; камера, микрофон, геолокация и т.п. — нет
-  ses.setPermissionRequestHandler((wc, permission, callback, details) => {
-    const ok = ['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen'].includes(permission);
-    callback(ok && (details.requestingUrl || '').startsWith(SITE_ORIGIN));
+  // Разрешения страницам: буфер обмена, уведомления и микрофон (0.1.13, голосовой ввод) — только нашему сайту; камера, геолокация и т.п. — нет
+  ses.setPermissionRequestHandler(async (wc, permission, callback, details) => {
+    const from = details.requestingUrl || '', ours = URL.canParse(from) && new URL(from).origin === SITE_ORIGIN, types = details.mediaTypes || [];
+    if (permission === 'media') {
+      if (!ours || !types.length || types.some(x => x !== 'audio')) return callback(false);
+      return callback(process.platform !== 'darwin' || await systemPreferences.askForMediaAccess('microphone').catch(() => false));
+    }
+    callback(ours && ['clipboard-read', 'clipboard-sanitized-write', 'notifications', 'fullscreen'].includes(permission));
   });
 }
 
