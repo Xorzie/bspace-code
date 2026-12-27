@@ -1,7 +1,7 @@
 // Live-агент: сам разговор. Без Electron и без звука — всё приходит снаружи, поэтому проверяется обычным Node (tools/test_live_talk.js).
 //   engine — say(id, text, lang), hush();  frames — экран (frames.js) или null;  turn(body, onEvent, signal) — шаг на сервере;
 //   task(title, task, onEvent) — поручить агенту IDE;  control — мышь и клавиатура (control.js);  image(путь) — картинка с диска для отчёта
-//   второго агента (helper.js);  ui(событие) — показать;  opts() — настройки сейчас;  save(история, номер последней реплики).
+//   второго агента (helper.js);  past(запрос) — прошлые разговоры;  answerTask(…) — ответить агенту IDE;  ui(событие) — показать;  opts() — настройки сейчас;  save(история, номер последней реплики).
 // Что видит модель (25.12, Илья): «[#7] Сможешь пожалуйста [28-99] сделать мне [100-121] сайт [122-160] [договорил]». Номера реплик и кадров
 // постоянные, новое только дописывается. Агент работает мышью, а человек заговорил — работа не обрывается: слова приходят перед следующим
 // шагом с пометкой [ещё говорит], вслух агент в это время молчит, а конец речи отмечает [договорил].
@@ -14,8 +14,11 @@ const { Helper, look, thin } = require('./helper');
 const MAX_STEPS = 8, MAX_ACT_STEPS = 60, MAX_PLAY_STEPS = 600;
 const KEEP = { max: 1200, chars: 700000 }, LEAVE = { max: 600, chars: 300000 };   // крайняя защита; обычно раньше приходит сводка
 const COMPACT_AT = .85, COMPACT_NOW = .95, TAIL = .2;       // доли лимита контекста: сводка в паузе; прямо посреди работы; сколько последнего оставить дословно
-const STOP = /^(стоп|стой|остановись|хватит|прекрати|отмена|stop)$/;
 const YES = /^(да|давай|можно|играй|играть|разрешаю|конечно|ок|окей|yes|ok|sure|play)$/, NO = /^(нет|нельзя|не|no|стоп|стой)$/;
+// Обещал, но ничего не вызвал (27.12: «уже делаю» три раза подряд, а на компьютере тишина)
+const PROMISE = /(^|[^\p{L}])(делаю|открываю|открою|запускаю|запущу|нажимаю|нажму|печатаю|напечатаю|пишу|напишу|ищу|найду|закрываю|закрою|включаю|включу|перехожу|переключаю|выполняю|сделаю|поручил|поручаю|передал|opening|launching|clicking|typing|i'll|i will|doing it)(?![\p{L}])/iu;
+const QUIET_WORK = 25000;                   // работая молчит; дольше — одна короткая фраза, чтобы человек не гадал
+const AROUND = { ms: 25000, chars: 900 };   // сколько чужой речи рядом прикладываем к реплике
 const GAP = 800;                            // мс тишины между словами — новая метка кадров, даже если слов меньше трёх
 const DRAFT_MS = 900, MAX_DRAFTS = 3;       // «Быстро»: через сколько тишины готовить ответ заранее и сколько раз за реплику
 
@@ -40,6 +43,8 @@ class Talk {
     this.startedAt = 0;
     this.sayId = this.played = 0;       // последняя фраза, отданная голосу, и последняя доигранная
     this.people = new Set();
+    this.around = [];                   // кто-то говорит рядом: { at, text, who, sound } — уйдёт модели вместе со следующей репликой человека
+    this.spokeAt = 0; this.talkEnd = 0; this.ack = null;
     this.draft = null;                  // «Быстро»: ответ, который готовится, пока идёт пауза { text, events, on, done, ac }
     this.drafts = 0;
     this.hold = new Map();              // озвученное заранее: номер фразы → звук (или null, пока готовится)
@@ -49,6 +54,7 @@ class Talk {
         const t = this.setTimeout(() => done(false), 60000), done = this.asked = (ok) => { if (this.asked !== done) return; this.asked = null; this.clearTimeout(t); this.ui({ t: 'asked' }); res(ok); };
         this.ui({ t: 'ask-game' });
       });
+      this.control.cut = () => this.heard.length > this.given || this.inbox.length > 0;      // заговорил — остальные действия вызова не делаем
       this.control.onHalt = (who, why) => { if (this.asked) this.asked(false); this.ui({ t: 'halt', why }); if (who === 'helper') this.helper.stop('управление остановил человек'); };
     }
   }
@@ -72,16 +78,49 @@ class Talk {
     const words = T.join(T.clean(T.toWords(p.tokens || [], p.times || []).map(x => ({ w: x.w, at: p.at + x.t * 1000, end: p.at + x.e * 1000 + 120 }))), this.opts().terms);
     if (words.length && !this.echo(words)) {
       if (words.length <= 4 && this.asked && words.some(x => YES.test(T.bare(x.w)) || NO.test(T.bare(x.w)))) { this.asked(!words.some(x => NO.test(T.bare(x.w)))); if (!this.speech) this.quiet(); return; }      // ответ на «Играть?»
-      if (words.length <= 4 && words.some(x => STOP.test(T.bare(x.w))) && this.control && this.control.holder) this.halt();
+      const stop = T.isStop(words);
+      if (stop && this.control && this.control.holder) this.halt();
+      else if (this.busy() && !stop && (p.sound || T.isSoft(words))) {          // «ага», «а?», шум — не перебиваем: он договорит
+        if (this.talking && !p.sound) this.ack = { at: this.now(), p };         // но если он закончит вопросом, это и был ответ
+        if (!this.speech) this.quiet();
+        return;
+      }
       else if (this.working()) this.mute();
       else if (this.busy()) this.interrupt();
       this.set('hearing');
       if (p.who) this.people.add(p.who);
       this.dropDraft();                                    // человек продолжил — заготовленный ответ уже не к месту
-      this.heard.push({ text: this.tagged(words), plain: words.map(x => x.w).join(' '), who: p.who, sound: p.sound });
+      this.heard.push({ at: p.at || 0, text: this.tagged(words), plain: words.map(x => x.w).join(' '), who: p.who, sound: p.sound });
       this.ui({ t: 'heard', text: this.plain() });
+      if (this.working()) this.nudge();
     }
     if (!this.speech) this.quiet();
+  }
+
+  // Рядом говорит кто-то другой или играет видео. Само по себе ничего не запускает и не обрывает
+  onAround(e) {
+    const words = T.clean(T.toWords(e.tokens || [], []).map(x => ({ w: x.w })));
+    if (words.length && this.echo(words, .5)) return;
+    if (!words.length && !e.sound) return;
+    const text = T.terms(words.map(x => x.w).join(' '), this.opts().terms), last = this.around[this.around.length - 1];
+    if (e.sound && last && last.sound === e.sound && !text) return;
+    if (e.who) this.people.add(e.who);
+    this.around.push({ at: e.at || 0, text, who: e.who || 0, sound: e.sound || '' });
+    while (this.around.length > 40) this.around.shift();
+  }
+  nearby() {                            // чужие слова, которые относятся к этой реплике: незадолго до неё и во время
+    const from = (this.startedAt || this.now()) - AROUND.ms, l = this.around.filter(a => a.at >= from);
+    this.around = [];
+    let n = 0;
+    return l.reverse().filter(a => (n += a.text.length + 20) <= AROUND.chars).reverse();
+  }
+
+  // Человек заговорил, пока агент думает над следующим действием: не ждём, а начинаем шаг заново — уже с его словами. Один раз за реплику
+  nudge(force) {
+    const run = this.run;
+    if (!run || !run.step || (!force && run.nudged === this.no && this.no)) return;
+    run.again = true; run.nudgedNow = true;
+    run.step.abort();
   }
 
   // Метка после каждых 1–3 слов. Ставится один раз, когда фраза распознана, и больше не меняется
@@ -97,10 +136,10 @@ class Talk {
   }
 
   // Микрофон услышал самого агента из колонок (эхо убирает Chromium, но не всегда): почти все слова — из его же ответа
-  echo(words) {
-    if (!this.talking || words.length < 2) return false;
+  echo(words, part = .7) {
+    if ((!this.talking && this.now() - this.talkEnd > 3000) || words.length < 2) return false;
     const mine = new Set((this.aloud || '').split(/\s+/).map(T.bare));
-    return words.filter(x => mine.has(T.bare(x.w))).length >= words.length * 0.7;
+    return words.filter(x => mine.has(T.bare(x.w))).length >= words.length * part;
   }
 
   onQuiet() { this.speech = false; this.quiet(); }
@@ -113,7 +152,7 @@ class Talk {
       if (this.busy()) this.ui({ t: 'hush', on: false }); else this.idle();
       return;
     }
-    const pause = this.opts().pause * 1000;
+    const plain = this.plain(), full = this.opts().pause, pause = 1000 * (this.working() ? Math.min(full, 1.5) : T.done(plain, plain.split(/\s+/).length) ? Math.min(full, 2) : full);      // законченная короткая просьба или вопрос — отвечаем раньше (27.12: «очень долго»)
     this.endTimer = this.setTimeout(() => this.finish(), pause);
     if (this.opts().fast && !this.draft && this.drafts < MAX_DRAFTS && pause > DRAFT_MS + 300) this.draftTimer = this.setTimeout(() => this.prepare(), DRAFT_MS);
   }
@@ -160,9 +199,11 @@ class Talk {
   // Реплика для модели: номер, кто говорит, что за звук, слова с метками кадров и знак, договорил ли человек. Уже отданное не повторяем
   compose(final) {
     let who = this.given ? this.heard[this.given - 1].who : null;
-    const body = this.heard.slice(this.given).map(h => {
-      const tag = h.who && this.people.size > 1 && h.who !== who ? `[Человек ${h.who}] ` : '';
-      who = h.who;
+    const near = this.nearby(), many = this.people.size > 1 || near.some(a => a.text), list = [...this.heard.slice(this.given), ...near.map(a => ({ ...a, near: true }))].sort((a, b) => (a.at || 0) - (b.at || 0));
+    const body = list.map(h => {
+      if (h.near) { who = -1; return `[рядом: ${h.sound || (h.who > 1 ? `Человек ${h.who}` : 'кто-то ещё')}]${h.text ? ' ' + h.text : ''}`; }
+      const tag = many && h.who !== who && (h.who || who === null || who === -1) ? `[Человек ${h.who || 1}] ` : '';
+      who = h.who || who;
       return (h.sound ? `[${h.sound}] ` : '') + tag + h.text;
     }).join('\n');
     if (!this.no) this.no = ++this.count;
@@ -175,8 +216,9 @@ class Talk {
     const text = this.compose(true), plain = this.plain();
     this.reset();
     this.ui({ t: 'said', text: plain });
-    if (this.working()) { this.inbox.push(text); return; }       // дойдёт перед следующим действием
+    if (this.working()) { this.inbox.push(text); this.nudge(); return; }       // дойдёт перед следующим действием
     const n = this.takeNotes(), full = n.text + text, d = this.draft;
+    if (!this.opts().fast && this.control && this.opts().control && this.frames && T.DO.test(plain)) n.shots.push(...look(this.frames, {}, true, this.history).shots);      // просьба про экран — кадр «сейчас» сразу, без лишнего круга
     if (d && (d.text !== full || d.error)) this.dropDraft();
     this.draft = null;
     this.push({ role: 'user', content: withShots(full, n.shots) });
@@ -187,7 +229,7 @@ class Talk {
     this.dropDraft();
     this.ui({ t: 'said', text });
     const line = `${this.status()}[#${++this.count}] ${text}`;
-    if (this.working()) { this.mute(); this.inbox.push(line); return; }
+    if (this.working()) { this.mute(); this.inbox.push(line); this.nudge(true); return; }
     if (this.busy()) this.interrupt();
     const n = this.takeNotes();
     this.push({ role: 'user', content: withShots(n.text + line, n.shots) });
@@ -227,7 +269,17 @@ class Talk {
         if (run.acted && this.used > this.limit * COMPACT_NOW) { await this.compact(run.ac.signal); if (this.run !== run) break; }
         const calls = await this.step(run);
         if (this.run !== run) break;
-        if (!calls) { if (this.inbox.length) continue; break; }                 // пока работал, человек что-то сказал — отвечаем и на это
+        if (calls === 'again') continue;                    // человек заговорил — тот же шаг, но уже с его словами
+        if (!calls) {
+          if (this.inbox.length) continue;                  // пока работал, человек что-то сказал — отвечаем и на это
+          if (!run.called && !run.asked && this.opts().control && this.control && !this.control.holder && !(this.helper && this.helper.busy()) && PROMISE.test(run.voice + ' ' + run.chat)) {
+            run.asked = true;
+            this.history.push({ role: 'user', content: '[Приложение] Ты сказал, что делаешь это, но не вызвал ни одного инструмента — на компьютере ничего не происходит. Вызови инструмент сейчас. Не можешь — честно скажи почему. Уже сказанное не повторяй.' });
+            continue;
+          }
+          break;
+        }
+        run.called = true;
         const shots = [];
         for (const c of calls) { shots.push(...await this.tool(c, run) || []); if (this.run !== run) break; }
         if (this.run !== run) break;
@@ -239,6 +291,7 @@ class Talk {
     if (this.run !== run) return;       // перебили — там уже своя очередь
     this.run = null;
     if (this.control) this.control.release('main');
+    if (run.n) this.ui({ t: 'worked', n: run.n });
     if (this.frames && !this.startedAt) this.frames.release(this.now(), !!this.helper && this.helper.busy());
     this.save(this.history, this.count);
     if (!this.talking || this.played >= this.sayId) this.onSpoken();
@@ -275,14 +328,14 @@ class Talk {
   }
 
   async step(run) {
-    const ph = new T.Phrases(), d = run.draft;
-    run.draft = null;
+    const ph = new T.Phrases(), d = run.draft, still = !!run.acted;        // still — уже работает: что пишет между действиями, вслух не читаем
+    run.draft = null; run.again = false; run.step = new AbortController(); if (this.no) run.nudged = run.nudgedNow ? this.no : run.nudged; run.nudgedNow = false;
     let raw = '', calls = null, silent = false, err = null;
     run.voice = run.chat = '';
     if (!this.talking) this.aloud = '';
     const say = (list) => list.forEach(s => {
       if (!this.opts().voice || (run.acted && this.hearing())) return;        // человек говорит — не перебиваем, ответ виден текстом
-      this.talking = true;
+      this.talking = true; this.spokeAt = this.now();
       this.set('speaking');
       this.aloud += ' ' + s;
       const had = d && d.early.length && d.early[0].s === s && d.early.shift();
@@ -299,6 +352,7 @@ class Talk {
       }
       else if (e.t === 'd') {
         run[e.ch] += e.x;
+        if (still) return;
         this.ui(e);
         if (e.ch === 'voice') say(ph.feed(e.x));
       } else if (e.t === 'inner') {                        // «Быстро»: модель посмотрела кадры прямо на сервере
@@ -316,11 +370,16 @@ class Talk {
       d.on = on;
       await d.done;
       if (d.error && this.run === run) throw d.error;
-    } else await this.turn({ messages: this.history, model: this.model, game: !!run.played }, on, run.ac.signal);
+    } else await this.turn({ messages: this.history, model: this.model, game: !!run.played }, on, AbortSignal.any([run.ac.signal, run.step.signal])).catch(e => { if (!run.again) throw e; });
+    run.step = null;
     if (this.run !== run) return null;
-    say(ph.feed('', true));
+    if (run.again) { run.again = false; return 'again'; }
+    if (still) {                          // между действиями — только подпись в окошке; закончил — говорим
+      if (!calls) { for (const ch of ['voice', 'chat']) if (run[ch]) this.ui({ t: 'd', ch, x: run[ch] }); say(ph.feed(run.voice, true)); }
+      else { const x = (run.voice || run.chat).trim(); if (x) this.ui({ t: 'working', text: x }); if (x && !run.played && this.now() - this.spokeAt > QUIET_WORK) say(new T.Phrases().feed(x, true).slice(0, 1)); }
+    } else say(ph.feed('', true));
     if (err) throw new Error(err);
-    if (silent && !calls) { this.history.push({ role: 'assistant', content: '<silent/>' }); this.ui({ t: 'silent' }); return null; }
+    if (silent && !calls) { this.history.push({ role: 'assistant', content: '<silent/>' }); this.ui({ t: 'silent' }); return null; }      // промолчал — в окошке остаётся кнопка «Ответить»
     this.history.push({ role: 'assistant', content: raw, ...(calls ? { tool_calls: calls } : {}) });
     this.ui({ t: 'answered' });
     return calls;
@@ -330,14 +389,18 @@ class Talk {
     let a = {}, r = { text: 'Такого инструмента нет.' };
     try { a = JSON.parse(c.function.arguments || '{}'); } catch (e) { /* модель прислала не JSON */ }
     const n = c.function.name;
-    if (n === 'get_frames') {
+    if (n === 'get_frames' && this.control && this.control.view && !(a.ids || []).length) {          // «сейчас» для агента — его окно
+      const s = await this.control.see().catch(() => null);
+      r = s ? { text: `Снимок твоего окна «${this.control.view.title}» — в следующем сообщении.\n${this.control.view.items}`, shots: [s] } : look(this.frames, a, true, this.history);
+    } else if (n === 'get_frames') {
       r = look(this.frames, a, this.opts().control, this.history);
       this.ui({ t: 'looked', n: r.shots.length });
     } else if (n === 'act' && this.control) {
       run.acted = true;
       const x = await this.control.act('main', a, { name: this.model, scale: this.scale });
       r = { text: x.text, shots: x.shot ? [x.shot] : [] };
-      if (this.run === run) this.ui({ t: 'acted', n: (a.actions || []).length });
+      run.n = (run.n || 0) + (a.actions || []).length;
+      if (this.run === run) this.ui({ t: 'acted', n: run.n });
     } else if (n === 'play' && this.control) {
       run.acted = true;
       r = await this.control.play('main', a, { name: this.model, scale: this.scale });
@@ -345,9 +408,11 @@ class Talk {
       run.played = run.played || !!r.playing;
     } else if (n === 'run_task') {
       const title = String(a.title || 'Задача').slice(0, 60);
-      r = { text: await this.task(title, String(a.task || ''), (e) => this.note(e)).catch(e => `Не запустилась: ${e.message || e}`) };
+      r = { text: await this.task(title, String(a.task || ''), (e) => this.note(e), a.dialog !== 'new').catch(e => `Не запустилась: ${e.message || e}`) };
       this.ui({ t: 'task', title });
-    } else if (n === 'delegate' && this.helper) {          // второй агент: слабее — дешевле, сильнее — для трудного
+    } else if (n === 'task_reply' && this.answerTask) r = { text: await this.answerTask({ text: String(a.text || ''), approve: a.approve }).catch(e => `Не передалось: ${e.message || e}`) };
+    else if (n === 'past_talks' && this.past) r = { text: this.past({ find: String(a.find || ''), open: String(a.open || '') }) };
+    else if (n === 'delegate' && this.helper) {          // второй агент: слабее — дешевле, сильнее — для трудного
       const title = String(a.title || 'Задача').slice(0, 60), [, model, effort] = /^(.*):([a-z]*)$/.exec(String(a.to || '')) || [null, String(a.to || ''), ''], control = !!a.control && !!this.opts().control;
       const ids = Array.isArray(a.frames) ? a.frames : [], q = control ? 'act' : a.quality;
       if (control) this.control.release('main');           // отдал мышь — сам больше не трогает
@@ -387,7 +452,9 @@ class Talk {
   }
 
   onSpoken() {                          // договорил всё
-    this.talking = false;
+    this.talking = false; this.talkEnd = this.now();
+    const k = this.ack; this.ack = null;
+    if (!this.run && k && this.now() - k.at < 6000 && /\?\W*$/.test(this.aloud || '')) { this.startedAt = this.startedAt || k.at; this.onPhrase({ ...k.p, late: true }); return; }      // «да» прозвучало, пока он договаривал вопрос
     if (!this.run) { this.idle(); this.flushNotes(); }
   }
 
@@ -401,7 +468,13 @@ class Talk {
     this.answer();
   }
 
-  fresh() { this.dropDraft(); if (this.helper) this.helper.stop('', true); this.interrupt(); this.reset(); this.inbox = []; this.notes = []; this.archive = []; this.used = 0; this.history = []; this.model = ''; this.people.clear(); this.save([], this.count); this.ui({ t: 'fresh' }); this.idle(); }
+  force() {                             // промолчал, а говорили с ним: кнопка «Ответить»
+    if (this.busy() || !this.history.length) return;
+    this.push({ role: 'user', content: '[Приложение] Человек нажал «Ответить»: его последняя реплика была тебе. Ответь на неё.' });
+    return this.answer();
+  }
+
+  fresh() { this.dropDraft(); if (this.helper) this.helper.stop('', true); this.interrupt(); this.reset(); this.inbox = []; this.notes = []; this.archive = []; this.around = []; this.used = 0; this.history = []; this.model = ''; this.people.clear(); this.save([], this.count); this.ui({ t: 'fresh' }); this.idle(); }
   stop() { this.dropDraft(); if (this.helper) this.helper.stop('', true); this.interrupt(); this.reset(); if (this.frames) this.frames.clear(); }
 }
 

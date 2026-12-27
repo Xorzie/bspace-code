@@ -1,6 +1,8 @@
 // Live-агент: кого слушать (26.12, Илья: «сестра рядом, у неё эфир, с кухни музыка — отправил шесть сообщений и ни на одно не ответил»).
 // Детектор речи слышит любой голос, поэтому пауза не наступала, а чужая фраза обрывала ответ. Здесь решаем, чей это голос: сравниваем с голосом
-// хозяина (модель «кто говорит») и с его громкостью — он ближе всех к микрофону. Чужая речь паузу не сбрасывает и до разговора не доходит.
+// хозяина (модель «кто говорит») и с его громкостью — он ближе всех к микрофону. Чужая речь паузу не сбрасывает и ответ не обрывает.
+// 27.12 (Илья: «разговаривал с другим человеком — он не отличил»): чужие слова больше не выбрасываем, а отдаём отдельно (around) с номером человека:
+// без второй половины разговора нейросеть не могла понять, что говорят не с ней.
 // Голос хозяина запоминается сам с первых фраз (или по кнопке) и лежит только на этом компьютере. Без моделей: всё приходит снаружи.
 'use strict';
 
@@ -17,9 +19,27 @@ function frames(x) { const out = []; for (let i = 0; i + FRAME <= x.length; i +=
 function loudness(x) { const f = frames(x).sort((a, b) => b - a), n = Math.max(1, f.length >> 1); return f.length ? f.slice(0, n).reduce((s, v) => s + v, 0) / n : -100; }
 const scaled = (x, g) => (g === 1 ? x : x.map(v => clamp(v * g, -1, 1)));
 
+// Люди рядом: хозяин — 1, остальные — 2, 3… по голосу. Короткое «а?» голосом не узнать — честно говорим 0, «неизвестно кто»
+class People {
+  constructor() { this.list = []; }
+  forget(v) { this.list = this.list.filter(x => cos(x.v, v) < .5); }          // голос хозяина стал известен — он больше не «кто-то»
+  who(v, s, own) {
+    if (!v || s < .9) return 0;
+    v = unit(v);
+    if (own && cos(v, own) >= .5) return 1;
+    let best = -1, top = .45;
+    this.list.forEach((x, i) => { const c = cos(v, x.v); if (c > top) { top = c; best = i; } });
+    if (best < 0) { if (s < 1.4 || this.list.length >= 5) return 0; this.list.push({ v, n: 1 }); best = this.list.length - 1; }
+    else { const x = this.list[best]; if (x.n < 50) { x.v = unit(x.v.map((a, k) => a * x.n + v[k])); x.n++; } }
+    return best + (own ? 2 : 1);
+  }
+}
+// Сколько секунд в куске действительно говорят: тишина по краям голос не раскрывает
+function voiced(x) { const f = frames(x), top = Math.max(-100, ...f); return f.filter(v => v > top - 22).length * FRAME / RATE; }
+
 class Ear {
-  // detect(кусок) → слышна ли речь; embed(кусок) → голос вектором или null; words(кусок) → { tokens, times }; out(событие); person, sound — необязательно
-  constructor(d) { Object.assign(this, { person: () => 0, sound: () => '' }, d); this.onlyMe = true; this.own = null; this.loud = -60; this.pre = []; this.cur = null; this.heard = false; this.cands = []; this.learning = null; this.at = 0; }
+  // detect(кусок) → слышна ли речь; embed(кусок) → голос вектором или null; words(кусок) → { tokens, times }; out(событие); sound — необязательно
+  constructor(d) { Object.assign(this, { sound: () => '' }, d); this.people = new People(); this.onlyMe = true; this.own = null; this.loud = -60; this.pre = []; this.cur = null; this.heard = false; this.cands = []; this.learning = null; this.at = 0; }
 
   set({ onlyMe, own, learn }) {
     if (typeof onlyMe === 'boolean') this.onlyMe = onlyMe;
@@ -42,7 +62,7 @@ class Ear {
     if (on && c.len >= ENOUGH && c.len - c.checked >= STEP) this.check();
     if (!on) this.close(false);
     else if (c.last >= 0 && c.len - c.last > TAIL) this.close(true);           // хозяин замолчал, а фон говорит дальше
-    else if (c.len > MAX) { if (c.last >= 0) { this.phrase(c.len); this.restart(c.len); } else this.restart(c.len - WINDOW); }
+    else if (c.len > MAX) { if (c.last >= 0) { this.phrase(c.len); this.restart(c.len); } else { this.foreign(0, c.len - WINDOW); this.restart(c.len - WINDOW); } }
   }
 
   open(parts) { this.cur = { parts: [...parts], len: parts.reduce((n, x) => n + x.length, 0), first: -1, last: -1, checked: 0 }; }
@@ -85,9 +105,20 @@ class Ear {
     const c = this.cur;
     if (c.first < 0 && !noisy && this.mine(this.all())) { c.first = 0; c.last = c.len; if (!this.heard) { this.heard = true; this.out({ t: 'speech' }); } }
     const end = noisy ? Math.min(c.len, c.last + sec(.3)) : c.len;
-    if (c.first >= 0) this.phrase(end);
+    if (c.first < 0) this.foreign(0, c.len);
+    else { if (c.first > sec(.9)) this.foreign(0, c.first); this.phrase(end); }
     if (noisy) this.restart(end); else { this.cur = null; this.pre = []; }
     if (this.heard) { this.heard = false; this.out({ t: 'quiet' }); }
+  }
+
+  // Говорит кто-то рядом (или видео): распознаём и отдаём отдельно. Ни паузу, ни ответ это не трогает
+  foreign(from, to) {
+    const c = this.cur, x = this.all().slice(from, to), s = x.length / RATE;
+    if (s < .5 || loudness(x) < -62) return;
+    let peak = 0;
+    for (const v of x) peak = Math.max(peak, Math.abs(v));
+    const y = scaled(x, clamp(.7 / (peak || 1), 1, 20)), r = this.words(y), said = (r.tokens || []).length > 0, sound = this.sound(y), n = voiced(x);
+    if (said || sound) this.out({ t: 'around', at: this.at - (c.len - from) / RATE * 1000, tokens: said ? r.tokens : [], who: sound ? 0 : this.people.who(n >= .9 ? this.embed(x) : null, n, this.own && this.own.v), sound });
   }
 
   phrase(end) {
@@ -98,14 +129,14 @@ class Ear {
     const x = scaled(raw, clamp(.7 / (peak || 1), 1, 20)), r = this.words(x), said = (r.tokens || []).length > 0;
     if (said) this.learn(raw);
     this.out({ t: 'phrase', at: this.at - (c.len - from) / RATE * 1000, tokens: said ? r.tokens : [], times: said ? r.times : [],
-      who: !said ? 0 : this.onlyMe && this.own ? 1 : this.person(x), sound: said ? this.sound(x) : '' });
+      who: !said ? 0 : this.onlyMe && this.own ? 1 : this.people.who(voiced(raw) >= .9 ? this.embed(raw) : null, voiced(raw), this.own && this.own.v), sound: said ? this.sound(x) : '' });
   }
 
   learn(x) {
     const s = x.length / RATE, long = s >= 1.2 && this.embed(x);
     if (!long) return;
     const v = unit(long), db = loudness(x), add = (o) => { o.v = unit(o.v ? o.v.map((a, i) => a * Math.min(o.n, 40) + v[i]) : v); o.n++; o.s += s; o.db = o.n === 1 ? db : o.db * .8 + db * .2; };
-    const save = (o, how) => { this.own = { v: o.v, n: o.n, s: o.s, db: o.db }; this.out({ t: 'voice', own: this.own, how }); };
+    const save = (o, how) => { this.own = { v: o.v, n: o.n, s: o.s, db: o.db }; this.people.forget(this.own.v); this.out({ t: 'voice', own: this.own, how }); };
     if (this.learning) { add(this.learning); if (this.learning.s >= KNOW - 1) { const o = this.learning; this.learning = null; save(o, 'learned'); } return; }
     if (this.own) { if (cos(v, this.own.v) >= .6) { add(this.own); if (this.own.n % 5 === 0) save(this.own, 'more'); } return; }
     let c = this.cands.find(o => cos(v, o.v) >= .5);
@@ -115,4 +146,4 @@ class Ear {
   }
 }
 
-module.exports = { Ear, loudness, unit, RATE };
+module.exports = { Ear, People, voiced, loudness, unit, RATE };

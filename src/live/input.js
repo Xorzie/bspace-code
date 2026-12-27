@@ -4,11 +4,14 @@
 //   2) не вышло — сообщения мыши и клавиатуры только нужному окну (PostMessage). Для сочетаний и перетаскивания «зажатые» Ctrl, Shift, Alt и
 //      кнопку мыши ставим в очереди ввода этого окна (AttachThreadInput + SetKeyboardState), у человека они не зажаты;
 //   3) окна двигаем и растягиваем напрямую, ползунки — через их значение.
+// 27.12 (Илья: «работать в другом окне, не меняя мой фокус»): открыл программу или взял окно (a) — это «окно агента»: оно стоит ПОЗАДИ окна человека,
+// нажатия ищут цель внутри него, а не под точкой экрана, и снимается оно само (v), даже закрытое другими. Вперёд его показываем один раз, в конце (r).
 // Чего так нельзя: Win и Alt+Tab (они одни на всю систему), файлы из окна в окно (их ведёт сама Windows по настоящему курсору).
 // Игры (25.12, Илья; так же играет Skydive): p — ввод по времени. Сначала своими нажатиями в окно игры (браузерные и обычные игры, человек работает
 // дальше). Minecraft, шутеры и другие читают саму мышь — им нужен режим f r: настоящие мышь и клавиатура, игра впереди. Его включает только человек
 // (control.js спрашивает), а стоит ему двинуть мышь или нажать клавишу — всё отпускаем и отдаём: «u take». Зажатое само отпускается через 8 секунд.
 // Строка на вход → «ok способ» или «err …»:  c x y кнопка раз имя64 — нажать;  g x1 y1 x2 y2 — перетащить;  w x y dx dy — колесо;  t текст64;
+//   m p|n мс список — пачка нажатий: точки «x,y;x,y» или надписи «имя64;имя64»;  a название64 — взять окно в работу;  v — его снимок: «view заголовок64 x y w h iw ih jpeg64 элементы64»;  в c вместо x y можно «- -»: по надписи;
 //   k 17,83 — клавиши вместе;  h x y — навести;  o что64 — открыть программу или сайт;  s название64 — показать окно;
 //   i название64 — об окне: «look …»;  f r|w — приготовиться к игре (r — настоящие мышь и клавиатура);  p программа — ход: D код / U код — клавиша вниз / вверх, B кнопка 1|0, M dx dy мс — повернуть, A x y — в точку, W щелчки, T текст64, S мс;  x — прервать её (без ответа)  r — забыть, куда печатал.
 // Сам по себе: «u mouse» / «u keys» — человек нажимал (что именно — не смотрим)
@@ -19,8 +22,8 @@ const fs = require('fs');
 const path = require('path');
 
 const SCRIPT = String.raw`$ErrorActionPreference = 'Stop'
-Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase
-Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase -TypeDefinition @'
+Add-Type -AssemblyName UIAutomationClient, UIAutomationTypes, WindowsBase, System.Drawing
+Add-Type -ReferencedAssemblies UIAutomationClient, UIAutomationTypes, WindowsBase, System.Drawing -TypeDefinition @'
 using System; using System.Runtime.InteropServices; using System.Threading; using System.Text; using System.Collections.Generic; using System.Windows.Automation;
 public static class BsInput {
   [StructLayout(LayoutKind.Sequential)] struct MI { public int dx, dy, data; public uint flags, time; public IntPtr extra; }
@@ -65,6 +68,23 @@ public static class BsInput {
   [DllImport("kernel32.dll")] static extern uint GetCurrentThreadId();
   [DllImport("user32.dll")] static extern bool GetLastInputInfo(ref LII l);
   [DllImport("user32.dll")] static extern uint MapVirtualKeyW(uint c, uint t);
+  [StructLayout(LayoutKind.Sequential)] struct FL { public int size; public IntPtr h; public int flags, count, ms; }
+  [DllImport("user32.dll")] static extern bool FlashWindowEx(ref FL f);
+  [DllImport("user32.dll")] static extern bool LockSetForegroundWindow(uint c);
+  [DllImport("user32.dll")] static extern void NotifyWinEvent(uint e, IntPtr h, int o, int c);
+  [DllImport("user32.dll")] static extern bool IsWindow(IntPtr h);
+  [DllImport("user32.dll")] static extern int GetWindowLongW(IntPtr h, int i);
+  [DllImport("user32.dll")] static extern IntPtr ChildWindowFromPointEx(IntPtr h, PT p, uint f);
+  [DllImport("user32.dll")] static extern bool EnumChildWindows(IntPtr h, Each f, IntPtr l);
+  [DllImport("user32.dll")] static extern bool PrintWindow(IntPtr h, IntPtr dc, uint f);
+  [DllImport("dwmapi.dll", EntryPoint = "DwmGetWindowAttribute")] static extern int DwmInt(IntPtr h, int a, out int v, int size);
+  [DllImport("user32.dll")] static extern IntPtr GetMenu(IntPtr h);
+  [DllImport("user32.dll")] static extern int GetMenuItemCount(IntPtr m);
+  [DllImport("user32.dll")] static extern IntPtr GetSubMenu(IntPtr m, int i);
+  [DllImport("user32.dll")] static extern uint GetMenuItemID(IntPtr m, int i);
+  [DllImport("user32.dll")] static extern uint GetMenuState(IntPtr m, uint i, uint f);
+  [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern int GetMenuStringW(IntPtr m, uint i, StringBuilder s, int n, uint f);
+  static IntPtr aw; static bool fresh;                       // окно агента; fresh — только что открыто, в нём ещё ничего не нажимали
   static readonly object Out = new object();
   static IntPtr woken;                                       // окно, которое считает себя активным, хотя впереди окно человека
   static AutomationElement target; static IntPtr window;    // куда агент «поставил курсор»: печатает туда, а не туда, где работает человек
@@ -79,7 +99,7 @@ public static class BsInput {
     if (front == IntPtr.Zero) return;
     int t = Environment.TickCount;
     do {
-      IntPtr now = GetForegroundWindow();
+      IntPtr now = GetForegroundWindow(); if (now != front) Guard(false);
       if (now != front) {
         if (Down(1) || Down(18) || Down(91)) return;
         woken = IntPtr.Zero; uint me = GetCurrentThreadId(), a = now == IntPtr.Zero ? 0 : Thr(now), b = Thr(front);
@@ -87,16 +107,124 @@ public static class BsInput {
         try {
           SetForegroundWindow(front);
           if (GetForegroundWindow() != front) { SwitchToThisWindow(front, false); }
-          if (keepOnTop && now != IntPtr.Zero) { SetWindowPos(now, new IntPtr(-1), 0, 0, 0, 0, 0x13); SetWindowPos(now, new IntPtr(-2), 0, 0, 0, 0, 0x13); }
+          if (aw != IntPtr.Zero && Top(now) == aw) Behind(front);
+          else if (keepOnTop && now != IntPtr.Zero) { SetWindowPos(now, new IntPtr(-1), 0, 0, 0, 0, 0x13); SetWindowPos(now, new IntPtr(-2), 0, 0, 0, 0, 0x13); }
         } finally { if (b != a) AttachThreadInput(me, b, false); if (a != 0) AttachThreadInput(me, a, false); }
       }
       Thread.Sleep(10);
     } while (Environment.TickCount - t < ms);
   }
 
+  // Пока агент работает, ни одна программа не может забрать фокус сама (открытая программа, окно с вопросом): Windows сам откажет ей и мигнёт на панели задач
+  static void Guard(bool on) {
+    IntPtr f = GetForegroundWindow(); if (f == IntPtr.Zero) return; uint me = GetCurrentThreadId(), t = Thr(f);
+    bool a = t != me && AttachThreadInput(me, t, true); try { LockSetForegroundWindow(on ? 1u : 2u); } finally { if (a) AttachThreadInput(me, t, false); }
+  }
+
+  // --- окно агента ---
+  static uint Pid(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
+  static bool Seen(IntPtr h) { int c; return IsWindowVisible(h) && !(DwmInt(h, 14, out c, 4) == 0 && c != 0); }
+  static RC Frame(IntPtr h) { RC r; if (DwmGetWindowAttribute(h, 9, out r, Marshal.SizeOf(typeof(RC))) != 0 || r.r <= r.l) GetWindowRect(h, out r); return r; }
+  static bool In(RC r, int x, int y) { return x >= r.l && x < r.r && y >= r.t && y < r.b; }
+  static string Title(IntPtr h) { var s = new StringBuilder(300); GetWindowTextW(h, s, 300); return s.ToString(); }
+  static bool warm;
+  static bool Chromium(IntPtr h) { return Class(h).StartsWith("Chrome_"); }
+  static void Behind(IntPtr front) {                          // за окном человека. Браузеры и программы на них закрытыми не рисуют — их держим над ним, но без фокуса
+    if (aw == IntPtr.Zero || aw == front) return;
+    SetWindowPos(aw, Chromium(aw) ? IntPtr.Zero : front, 0, 0, 0, 0, 0x13); if (Chromium(aw)) { bool hid = Covered(aw); Raise(aw); if (hid) { NotifyWinEvent(0x800B, aw, 0, 0); Thread.Sleep(450); } }      // браузер узнаёт, что его снова видно, только по событию «окно сдвинулось»
+  }
+  static bool Covered(IntPtr h) { RC r = Frame(h); for (int i = 1; i < 6; i++) for (int j = 1; j < 6; j++) if (Top(WindowFromPoint(new PT { x = r.l + (r.r - r.l) * i / 6, y = r.t + (r.b - r.t) * j / 6 })) == h) return false; return true; }
+  static void Raise(IntPtr h) { SetWindowPos(h, new IntPtr(-1), 0, 0, 0, 0, 0x13); SetWindowPos(h, new IntPtr(-2), 0, 0, 0, 0, 0x13); }
+  static List<IntPtr> Mine() {                                // само окно и всё, что оно открыло поверх себя: меню, списки, вопросы. Сверху вниз
+    var all = new List<IntPtr>(); uint pid = Pid(aw);
+    EnumWindows((h, l) => { if (h == aw) { all.Add(h); return true; } if (!Seen(h)) return true; RC r = Frame(h); if (r.r - r.l < 8 || r.b - r.t < 8) return true;
+      int st = GetWindowLongW(h, -16); if (GetAncestor(h, 3) == aw || (Pid(h) == pid && (st & unchecked((int)0x80000000)) != 0 && (st & 0xC00000) != 0xC00000)) all.Add(h); return true; }, IntPtr.Zero);
+    return all;
+  }
+  static IntPtr Deep(IntPtr h, int x, int y) {
+    for (int i = 0; i < 12; i++) { var p = new PT { x = x, y = y }; ScreenToClient(h, ref p); var c = ChildWindowFromPointEx(h, p, 7); if (c == IntPtr.Zero || c == h) break; h = c; } return h;
+  }
+  static IntPtr TopAt(int x, int y) { foreach (var h in Mine()) if (In(Frame(h), x, y)) return h; return IntPtr.Zero; }
+  static AutomationElement El(int x, int y) {                 // элемент под точкой: на экране или внутри окна агента (оно может быть закрыто другими)
+    if (aw == IntPtr.Zero) return AutomationElement.FromPoint(new System.Windows.Point(x, y));
+    var t = TopAt(x, y); if (t == IntPtr.Zero) return null; var h = Deep(t, x, y); var e = AutomationElement.FromHandle(h); var pt = new System.Windows.Point(x, y);
+    var cr = new CacheRequest(); cr.Add(AutomationElement.BoundingRectangleProperty); cr.Add(AutomationElement.IsOffscreenProperty);
+    for (int i = 0; i < 45; i++) {
+      AutomationElement next = null; using (cr.Activate()) foreach (AutomationElement c in e.FindAll(TreeScope.Children, Condition.TrueCondition)) if (!c.Cached.IsOffscreen && c.Cached.BoundingRectangle.Contains(pt)) next = c;
+      if (next == null) break; e = next;
+    }
+    return e;
+  }
+  // Все подписанные кнопки, поля и пункты окна — одним запросом. Не успело за отведённое время — обходимся без них
+  class Item { public string name, kind; public uint cmd; public System.Windows.Rect r; public AutomationElement e; }
+  static readonly Dictionary<int, string> Kinds = new Dictionary<int, string> { { 50000, "кнопка" }, { 50002, "галочка" }, { 50003, "список" }, { 50004, "поле" }, { 50005, "ссылка" }, { 50007, "пункт" }, { 50011, "меню" }, { 50013, "выбор" }, { 50019, "вкладка" }, { 50020, "надпись" }, { 50024, "строка дерева" }, { 50029, "строка" }, { 50030, "текст" }, { 50031, "кнопка" } };
+  static List<Item> Items(List<IntPtr> tops, int ms, bool all) {
+    var got = new List<Item>();
+    var th = new Thread(() => { try {
+      var cr = new CacheRequest(); cr.Add(AutomationElement.NameProperty); cr.Add(AutomationElement.BoundingRectangleProperty); cr.Add(AutomationElement.ControlTypeProperty);
+      cr.Add(AutomationElement.IsOffscreenProperty); Condition on = Condition.TrueCondition;
+      if (!all) { var ts = new List<Condition>(); foreach (int k in Kinds.Keys) ts.Add(new PropertyCondition(AutomationElement.ControlTypeProperty, ControlType.LookupById(k))); on = new OrCondition(ts.ToArray()); }
+      foreach (var h in tops) { Menu(got, GetMenu(h), "", 0); var wr = Frame(h); bool web = Chromium(h); AutomationElementCollection c; using (cr.Activate()) c = AutomationElement.FromHandle(h).FindAll(TreeScope.Descendants, on);
+        foreach (AutomationElement e in c) { var r = e.Cached.BoundingRectangle; if (r.IsEmpty || r.Width < 2 || r.Height < 2 || (!web && e.Cached.IsOffscreen) || r.Right < wr.l || r.Left > wr.r || r.Bottom < wr.t || r.Top > wr.b) continue; string k; Kinds.TryGetValue(e.Cached.ControlType.Id, out k); lock (got) got.Add(new Item { name = (e.Cached.Name ?? "").Trim(), kind = k ?? "", r = r, e = e }); } }
+    } catch { } }); th.IsBackground = true; th.Start(); th.Join(ms);
+    lock (got) return new List<Item>(got);
+  }
+  // Обычное меню Windows в окне позади не раскрыть — читаем все его команды сразу и отдаём нужную самому окну
+  static void Menu(List<Item> got, IntPtr m, string path, int deep) {
+    int n = m == IntPtr.Zero || deep > 3 ? 0 : GetMenuItemCount(m);
+    for (int i = 0; i < n && i < 60; i++) { var s = new StringBuilder(200); GetMenuStringW(m, (uint)i, s, 200, 0x400); string t = s.ToString().Split('\t')[0].Replace("&", "").Trim(); if (t == "") continue; var sub = GetSubMenu(m, i);
+      if (sub != IntPtr.Zero) { Menu(got, sub, path + t + " › ", deep + 1); continue; } uint id = GetMenuItemID(m, i); if (id != 0 && id != 0xFFFFFFFF && (GetMenuState(m, (uint)i, 0x400) & 3) == 0) lock (got) got.Add(new Item { name = path + t, kind = "команда меню", cmd = id }); }
+  }
+  // Похожи ли надписи: нейросеть могла ослышаться или прочитать «ива.cpp» вместо «ыва.cpp»
+  static double Like(string a, string b) {
+    a = a.ToLowerInvariant().Replace('ё', 'е').Trim(); b = b.ToLowerInvariant().Replace('ё', 'е').Trim(); if (a == "" || b == "") return 0; if (a == b) return 1;
+    if (b.Length > 2 && a.Contains(b)) return .93 - Math.Min(.13, (a.Length - b.Length) / 400.0); if (a.Length > 90 || b.Length > 90 || Math.Abs(a.Length - b.Length) > Math.Max(a.Length, b.Length) * .35) return 0;
+    var p = new int[b.Length + 1]; for (int j = 0; j <= b.Length; j++) p[j] = j;
+    for (int i = 1; i <= a.Length; i++) { int d = p[0]; p[0] = i; for (int j = 1; j <= b.Length; j++) { int u = p[j]; p[j] = Math.Min(Math.Min(p[j], p[j - 1]) + 1, d + (a[i - 1] == b[j - 1] ? 0 : 1)); d = u; } }
+    return 1 - (double)p[b.Length] / Math.Max(a.Length, b.Length);
+  }
+  static Item ByText(List<Item> l, string name, int x, int y, bool any) {      // any — точки нет, ищем лучшую надпись во всём окне
+    Item best = null; double top = 0;
+    foreach (var i in l) { double k = Like(i.name, name); if (i.cmd != 0) { k = any ? Math.Max(k, Like(i.name.Substring(i.name.LastIndexOf('›') + 1), name)) - .03 : 0; } if (k < .72) continue; if (!any) { double dx = Math.Max(0, Math.Max(i.r.Left - x, x - i.r.Right)), dy = Math.Max(0, Math.Max(i.r.Top - y, y - i.r.Bottom)), d = Math.Sqrt(dx * dx + dy * dy); if (d > 170) continue; k -= d / 1500; } if (i.kind != "" && i.kind != "текст") k += .02; if (k > top) { top = k; best = i; } }
+    return best;
+  }
+  static System.Drawing.Bitmap Shoot(out RC f) {              // окно агента вместе с его меню, как они нарисованы, а не то, что на экране
+    f = Frame(aw); var l = Mine(); foreach (var h in l) { var r = Frame(h); f.l = Math.Min(f.l, r.l); f.t = Math.Min(f.t, r.t); f.r = Math.Max(f.r, r.r); f.b = Math.Max(f.b, r.b); }
+    f.r = Math.Min(f.r, f.l + 5000); f.b = Math.Min(f.b, f.t + 4000);
+    var all = new System.Drawing.Bitmap(Math.Max(1, f.r - f.l), Math.Max(1, f.b - f.t), System.Drawing.Imaging.PixelFormat.Format32bppRgb); l.Reverse();
+    using (var g = System.Drawing.Graphics.FromImage(all)) foreach (var h in l) {
+      RC w, r = Frame(h); GetWindowRect(h, out w); int ww = w.r - w.l, wh = w.b - w.t; if (ww < 1 || wh < 1 || ww > 8000 || wh > 8000) continue;
+      using (var b = new System.Drawing.Bitmap(ww, wh, System.Drawing.Imaging.PixelFormat.Format32bppRgb)) {
+        using (var q = System.Drawing.Graphics.FromImage(b)) { var dc = q.GetHdc(); try { if (!PrintWindow(h, dc, 2)) PrintWindow(h, dc, 0); } finally { q.ReleaseHdc(dc); } }
+        g.DrawImage(b, new System.Drawing.Rectangle(r.l - f.l, r.t - f.t, r.r - r.l, r.b - r.t), new System.Drawing.Rectangle(r.l - w.l, r.t - w.t, r.r - r.l, r.b - r.t), System.Drawing.GraphicsUnit.Pixel);
+      }
+    }
+    return all;
+  }
+  static int Rank(Item i) { return i.kind == "надпись" ? 2 : i.cmd != 0 ? 1 : 0; }
+  static byte[] Small(System.Drawing.Bitmap b) { using (var s = new System.Drawing.Bitmap(b, 96, 54)) { var o = new byte[96 * 54]; for (int y = 0; y < 54; y++) for (int x = 0; x < 96; x++) { var c = s.GetPixel(x, y); o[y * 96 + x] = (byte)((c.R * 3 + c.G * 6 + c.B) / 10); } return o; } }
+  static string B64(string s) { return s == "" ? "-" : Convert.ToBase64String(Encoding.UTF8.GetBytes(s)); }
+  static string View() {                                      // ждём, пока окно перестанет меняться (не дольше 1,5 с), и снимаем
+    if (aw == IntPtr.Zero || !IsWindow(aw)) { aw = IntPtr.Zero; return "view"; }
+    RC f = new RC(); System.Drawing.Bitmap b = null; byte[] was = null; int t = Environment.TickCount; Thread.Sleep(90);
+    while (true) { if (b != null) b.Dispose(); b = Shoot(out f); var n = Small(b); int d = 0; if (was != null) for (int i = 0; i < n.Length; i++) if (Math.Abs(n[i] - was[i]) > 12) d++; if ((was != null && d < 6) || Environment.TickCount - t > 1500) break; was = n; Thread.Sleep(110); }
+    double k = Math.Min(1, 1568.0 / b.Width); int iw = Math.Max(1, (int)Math.Round(b.Width * k)), ih = Math.Max(1, (int)Math.Round(b.Height * k)); string jpg;
+    using (b) using (var s = new System.Drawing.Bitmap(iw, ih, System.Drawing.Imaging.PixelFormat.Format24bppRgb)) using (var m = new System.IO.MemoryStream()) {
+      using (var g = System.Drawing.Graphics.FromImage(s)) { g.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic; g.DrawImage(b, 0, 0, iw, ih); }
+      var q = new System.Drawing.Imaging.EncoderParameters(1); q.Param[0] = new System.Drawing.Imaging.EncoderParameter(System.Drawing.Imaging.Encoder.Quality, 80L);
+      s.Save(m, Array.Find(System.Drawing.Imaging.ImageCodecInfo.GetImageEncoders(), c => c.MimeType == "image/jpeg"), q); jpg = Convert.ToBase64String(m.ToArray());
+    }
+    var o = new List<string>(); var had = new HashSet<string>();
+    // Первый раз Windows отвечает о кнопках медленнее, а страница браузера, только что показанная из-под других окон, ещё не готова — спрашиваем ещё раз
+    var its = Items(Mine(), warm ? 800 : 2500, false); warm = true; if (Chromium(aw) && its.Count < 8) { Thread.Sleep(500); its = Items(Mine(), 1500, false); } its.Sort((p, q) => Rank(p) - Rank(q));       // сначала то, что нажимают, потом надписи
+    foreach (var i in its) { if (o.Count >= 90) break; if (i.cmd != 0) { if (o.Count < 60) o.Add(i.kind + "\t" + i.name + "\t-\t-"); continue; } bool field = i.kind == "поле" || i.kind == "текст"; if ((i.name == "" && !field) || i.r.Right < f.l || i.r.Left > f.r || i.r.Bottom < f.t || i.r.Top > f.b) continue;
+      string n = i.name.Replace('\n', ' ').Replace('\r', ' '); if (n.Length > 60) n = n.Substring(0, 60) + "…"; string z = i.kind + "\t" + n + "\t" + (int)((i.r.Left + i.r.Width / 2 - f.l) * k) + "\t" + (int)((i.r.Top + i.r.Height / 2 - f.t) * k); if (had.Add(z)) o.Add(z); }
+    return string.Join(" ", new object[] { "view", B64(Title(aw)), f.l, f.t, f.r - f.l, f.b - f.t, iw, ih, jpg, B64(string.Join("\n", o.ToArray())) });
+  }
+
   // --- сообщения только нужному окну ---
   static IntPtr L(int x, int y) { return (IntPtr)((y << 16) | (x & 0xFFFF)); }
-  static IntPtr At(int x, int y) { return WindowFromPoint(new PT { x = x, y = y }); }
+  static IntPtr At(int x, int y) { if (aw == IntPtr.Zero) return WindowFromPoint(new PT { x = x, y = y }); var t = TopAt(x, y); return t == IntPtr.Zero ? t : Deep(t, x, y); }
   static string Class(IntPtr h) { var s = new StringBuilder(200); GetClassNameW(h, s, 200); return s.ToString(); }
   static void Post(IntPtr h, uint m, long w, IntPtr l) { if (!PostMessageW(h, m, (IntPtr)w, l)) throw new Exception("окно не принимает нажатия (права администратора?)"); }
   static void PostClick(IntPtr h, int x, int y, string b, int n) {
@@ -108,8 +236,21 @@ public static class BsInput {
   static IntPtr Ask(IntPtr h, uint m, IntPtr w, IntPtr l, uint ms) { IntPtr r; return SendMessageTimeoutW(h, m, w, l, 2, ms, out r) == IntPtr.Zero ? new IntPtr(-99) : r; }
   static void Settle(IntPtr h, int posted) { for (int i = 0; i < posted + 2; i++) { Ask(h, 0, IntPtr.Zero, IntPtr.Zero, 1000); Thread.Sleep(4); } }      // дождаться, пока окно разберёт отправленное
   static GTI Info(uint t) { var g = new GTI(); g.size = Marshal.SizeOf(typeof(GTI)); GetGUIThreadInfo(t, ref g); return g; }
+  static void Aim() {                                         // печатают, ещё никуда не нажав: поле, где стоит курсор, или главное поле окна агента
+    if (window != IntPtr.Zero && (!IsWindow(window) || !IsWindowVisible(window))) { window = IntPtr.Zero; target = null; }
+    if (aw == IntPtr.Zero || (window != IntPtr.Zero && window != aw)) return;
+    var f = Info(Thr(aw)).focus; if (f != IntPtr.Zero && f != aw && Top(f) == aw && IsWindowVisible(f)) { window = f; return; }
+    IntPtr edit = IntPtr.Zero; long big = 0; EnumChildWindows(aw, (h, l) => { string c = Class(h); if ((c.IndexOf("edit", StringComparison.OrdinalIgnoreCase) >= 0 || c == "Scintilla") && IsWindowVisible(h)) { RC r; GetWindowRect(h, out r); long s = (long)(r.r - r.l) * (r.b - r.t); if (s > big) { big = s; edit = h; } } return true; }, IntPtr.Zero);
+    if (edit != IntPtr.Zero) { window = edit; return; }
+    bool had = window != IntPtr.Zero; window = aw; if (had) return; Item m = null; foreach (var i in Items(new List<IntPtr> { aw }, 900, false)) if (i.kind == "поле" || i.kind == "текст") { if (m == null || i.r.Width * i.r.Height > m.r.Width * m.r.Height) m = i; }
+    if (m != null) { target = m.e; var h = At((int)(m.r.Left + m.r.Width / 2), (int)(m.r.Top + m.r.Height / 2)); if (h != IntPtr.Zero) window = h; }
+  }
+  static bool Filled() {                                      // только что открытая программа показала старый документ (Блокнот в Windows 11 так делает) — дописывать в него нельзя
+    string c = Class(window); if (c.IndexOf("edit", StringComparison.OrdinalIgnoreCase) >= 0) return (long)Ask(window, 14, IntPtr.Zero, IntPtr.Zero, 500) > 0;
+    var v = target == null ? null : Pat<ValuePattern>(target, ValuePattern.Pattern); try { return v != null && (v.Current.Value ?? "").Trim() != ""; } catch { return false; }
+  }
   static IntPtr KeyWindow() {                                 // кому идут клавиши: поле с курсором внутри окна агента
-    if (window == IntPtr.Zero) throw new Exception("сначала нажми в том окне, где работаешь");
+    Aim(); if (window == IntPtr.Zero) throw new Exception("сначала нажми в том окне, где работаешь");
     var f = Info(Thr(window)).focus; if (f != IntPtr.Zero && Top(f) == Top(window)) return f;
     return Class(window) == "Chrome_RenderWidgetHostHWND" ? GetAncestor(window, 1) : window;
   }
@@ -229,16 +370,12 @@ public static class BsInput {
   static string Name(AutomationElement e) { try { return (e.Current.Name ?? "").Trim(); } catch { return ""; } }
   static bool Same(string a, string b) { a = a.ToLowerInvariant(); b = b.ToLowerInvariant(); return a == b || (b.Length > 2 && a.Contains(b)); }
   static double Dist(AutomationElement e, int x, int y) { var r = e.Current.BoundingRectangle; if (r.IsEmpty) return 1e9; double dx = Math.Max(0, Math.Max(r.Left - x, x - r.Right)), dy = Math.Max(0, Math.Max(r.Top - y, y - r.Bottom)); return Math.Sqrt(dx * dx + dy * dy); }
-  static AutomationElement Find(int x, int y, string name) {  // элемент под точкой; назвали надпись, а под точкой не она — ближайший с такой надписью (промах до 120 точек)
-    AutomationElement e = null; try { e = AutomationElement.FromPoint(new System.Windows.Point(x, y)); } catch { }
-    if (name == "" || e == null) return e;
+  static AutomationElement Find(int x, int y, string name, out Item hit) {  // элемент под точкой; назвали надпись, а под точкой не она — ближайший с такой или похожей надписью (промах до 170 точек)
+    AutomationElement e = null; hit = null; try { e = El(x, y); } catch { }
+    if (name == "") return e;
     var up = e; for (int i = 0; i < 3 && up != null; i++) { if (Same(Name(up), name)) return up; try { up = TreeWalker.ControlViewWalker.GetParent(up); } catch { break; } }
-    try {
-      var root = AutomationElement.FromHandle(GetAncestor(At(x, y), 2)); AutomationElement best = null; double bd = 121;
-      foreach (AutomationElement c in root.FindAll(TreeScope.Descendants, new PropertyCondition(AutomationElement.NameProperty, name, PropertyConditionFlags.IgnoreCase))) { double d = Dist(c, x, y); if (d < bd && !c.Current.IsOffscreen) { bd = d; best = c; } }
-      if (best != null) return best;
-    } catch { }
-    return e;
+    var tops = aw != IntPtr.Zero ? Mine() : new List<IntPtr> { Top(At(x, y)) }; hit = ByText(Items(tops, 1500, true), name, x, y, false);
+    return hit != null ? hit.e : e;
   }
   static T Pat<T>(AutomationElement e, AutomationPattern p) where T : class { object o; try { return e.TryGetCurrentPattern(p, out o) ? o as T : null; } catch { return null; } }
   static bool Press(AutomationElement e) {                    // нажать без мыши: кнопка, ссылка, галочка, пункт списка, вкладка, меню
@@ -259,21 +396,43 @@ public static class BsInput {
 
   static bool Wpf(IntPtr h) { return Class(Top(h)).StartsWith("HwndWrapper"); }
   const string WpfHint = "Напиши в name точную надпись, а вместо двойного нажатия, правой кнопки и перетаскивания — клавиши: enter, shift+f10, стрелки, ctrl+x и ctrl+v";
+  static string Did(string how, AutomationElement e) { string n = e == null ? "" : Name(e); if (n.Length > 80) n = n.Substring(0, 80); return how + " " + B64(n); }
   static string Click(int x, int y, string b, int n, string name) {
-    var e = Find(x, y, name); IntPtr h = At(x, y); target = null; window = h;
-    if (e != null && name != "") { var r = e.Current.BoundingRectangle; if (!r.IsEmpty && Same(Name(e), name) && !r.Contains(new System.Windows.Point(x, y))) { x = (int)(r.Left + r.Width / 2); y = (int)(r.Top + r.Height / 2); h = window = At(x, y); } }
+    Item hit; AutomationElement e; fresh = false;
+    if (x == int.MinValue) {                                  // только надпись: ищем её в окне агента, а без него — в окне человека
+      if (name == "") throw new Exception("нужна точка или надпись");
+      hit = ByText(Items(aw != IntPtr.Zero ? Mine() : new List<IntPtr> { GetForegroundWindow() }, 2500, true), name, 0, 0, true); if (hit == null) throw new Exception("не нашёл надписи «" + name + "»"); e = hit.e;
+      if (hit.cmd != 0) { Post(aw != IntPtr.Zero ? aw : GetForegroundWindow(), 0x111, hit.cmd, IntPtr.Zero); return "menu " + B64(hit.name); }
+    } else e = Find(x, y, name, out hit);
+    if (hit != null && !hit.r.Contains(new System.Windows.Point(x, y))) { x = (int)(hit.r.Left + hit.r.Width / 2); y = (int)(hit.r.Top + hit.r.Height / 2); }
+    IntPtr h = At(x, y); target = null; window = h;
     if (e != null && Editable(e)) target = e;
     string cls = Class(h); bool own = cls == "Button" || cls.StartsWith("WindowsForms10.BUTTON");      // у обычной кнопки Windows своё окно: UI Automation вытащил бы программу вперёд, сообщение — нет
-    if (b == "l" && n == 1 && e != null && target == null && !own) { try { if (Press(e)) return "element"; } catch (ElementNotEnabledException) { throw new Exception("эта кнопка сейчас неактивна"); } catch { } }
+    if (b == "l" && n == 1 && e != null && target == null && !own) { try { if (Press(e)) return Did("element", e); } catch (ElementNotEnabledException) { throw new Exception("эта кнопка сейчас неактивна"); } catch { } }
     if (h == IntPtr.Zero) throw new Exception("под точкой нет окна");
+    if (own && aw != IntPtr.Zero && b == "l") { for (int i = 0; i < n; i++) Post(h, 0xF5, 0, IntPtr.Zero); return Did("window", e); }       // закрытая другими кнопка обычному нажатию не верит: проверяет, она ли под курсором
     if (Wpf(h)) {                                             // WPF не верит нажатию, пока настоящий курсор не над ним: полю ставим курсор сами, остальное — честный отказ
       if (target == null || b != "l") throw new Exception("эта программа принимает только обычное нажатие на кнопки, поля и пункты. " + WpfHint);
-      IntPtr front = GetForegroundWindow(); target.SetFocus(); GiveBack(front, 60, false); return "element";
+      IntPtr front = GetForegroundWindow(); target.SetFocus(); GiveBack(front, 60, false); return Did("element", e);
     }
     PostClick(h, x, y, b, n);
-    return "window";
+    return Did("window", e);
+  }
+  // Пачка нажатий: все точки известны заранее, поэтому между ними ничего не ждём (gap — мс, 0 — сразу). Надписи ищем одним проходом до первого нажатия
+  static string Many(string kind, int gap, string[] list) {
+    var pts = new List<PT>(); fresh = false; target = null;
+    if (kind == "n") {
+      var all = Items(aw != IntPtr.Zero ? Mine() : new List<IntPtr> { GetForegroundWindow() }, 4000, true); var miss = new List<string>();
+      foreach (var x in list) { string n = S(x); Item hit = null; foreach (var i in all) if (string.Equals(i.name, n, StringComparison.OrdinalIgnoreCase)) hit = i; if (hit == null) hit = ByText(all, n, 0, 0, true); if (hit == null) miss.Add(n); else pts.Add(new PT { x = (int)(hit.r.Left + hit.r.Width / 2), y = (int)(hit.r.Top + hit.r.Height / 2) }); }
+      if (miss.Count > 0) throw new Exception("ничего не нажал, нет надписей: " + string.Join(", ", miss.ToArray()));
+    } else foreach (var x in list) { var a = x.Split(','); pts.Add(new PT { x = int.Parse(a[0]), y = int.Parse(a[1]) }); }
+    var hs = new IntPtr[pts.Count]; for (int i = 0; i < hs.Length; i++) { hs[i] = At(pts[i].x, pts[i].y); if (hs[i] == IntPtr.Zero) throw new Exception("под точкой " + (i + 1) + " нет окна, ничего не нажал"); }
+    int t = Environment.TickCount;
+    for (int i = 0; i < hs.Length; i++) { var q = pts[i]; ScreenToClient(hs[i], ref q); if (aw != IntPtr.Zero && Class(hs[i]).IndexOf("BUTTON", StringComparison.OrdinalIgnoreCase) >= 0) { Post(hs[i], 0xF5, 0, IntPtr.Zero); continue; } Post(hs[i], 0x200, 0, L(q.x, q.y)); Post(hs[i], 0x201, 1, L(q.x, q.y)); Post(hs[i], 0x202, 0, L(q.x, q.y)); if (gap > 0) Thread.Sleep(gap); window = hs[i]; }
+    int ms = Environment.TickCount - t; Settle(hs[hs.Length - 1], 1); return "many " + ms;
   }
   static string Type(string s) {
+    Aim(); if (fresh && window != IntPtr.Zero && Filled()) throw new Exception("в открывшемся окне уже есть чужой текст, дописывать в него не стал. Создай новый документ (key ctrl+n) или нажми туда, куда печатать"); fresh = false;
     if (window == IntPtr.Zero) throw new Exception("сначала нажми на поле, куда печатать");
     string cls = Class(window);
     if (cls.Contains("Edit") || cls.Contains("EDIT") || cls == "Scintilla") {        // обычное поле Windows: символы — прямо ему, в место курсора
@@ -293,7 +452,7 @@ public static class BsInput {
     bool alt = Array.IndexOf(k, 18) >= 0, ctrl = Array.IndexOf(k, 17) >= 0;
     if (Array.IndexOf(k, 91) >= 0 || (alt && Array.IndexOf(k, 9) >= 0) || (ctrl && Array.IndexOf(k, 27) >= 0)) throw new Exception("Win, Alt+Tab и Ctrl+Esc — одни на всю систему, у человека сменилось бы окно. Программу или сайт открой действием open, нужное окно покажи действием window");
     if (Array.IndexOf(k, 44) >= 0) throw new Exception("снимок экрана у тебя и так есть: get_frames");
-    var h = KeyWindow(); var held = Array.FindAll(k, v => v >= 16 && v <= 18); var main = Array.FindAll(k, v => v < 16 || v > 18);
+    var h = KeyWindow(); fresh = false; var held = Array.FindAll(k, v => v >= 16 && v <= 18); var main = Array.FindAll(k, v => v < 16 || v > 18);
     if (alt && main.Length == 1 && main[0] == 115) { Post(Top(h), 0x112, 0xF060, IntPtr.Zero); return "window"; }
     if (main.Length == 0) { main = held; held = new int[0]; }
     Wake(h); bool sys = alt && !ctrl;
@@ -304,7 +463,7 @@ public static class BsInput {
   static string Wheel(int x, int y, int dx, int dy) {
     IntPtr h = At(x, y); if (h == IntPtr.Zero) throw new Exception("под точкой нет окна"); IntPtr l = L(x, y);
     if (Wpf(h)) {
-      var e = AutomationElement.FromPoint(new System.Windows.Point(x, y)); ScrollPattern p = null;
+      var e = El(x, y); ScrollPattern p = null;
       while (e != null && (p = Pat<ScrollPattern>(e, ScrollPattern.Pattern)) == null) e = TreeWalker.ControlViewWalker.GetParent(e);
       if (p == null) throw new Exception("здесь нечего прокручивать");
       for (int i = 0; i < 3 * Math.Max(Math.Abs(dx), Math.Abs(dy)); i++) p.Scroll(dx == 0 || !p.Current.HorizontallyScrollable ? ScrollAmount.NoAmount : dx > 0 ? ScrollAmount.SmallIncrement : ScrollAmount.SmallDecrement, dy == 0 || !p.Current.VerticallyScrollable ? ScrollAmount.NoAmount : dy > 0 ? ScrollAmount.SmallDecrement : ScrollAmount.SmallIncrement);
@@ -339,7 +498,7 @@ public static class BsInput {
   }
   static bool Slide(int x, int y, int u, int v) {             // ползунок: сразу его значение
     try {
-      var e = AutomationElement.FromPoint(new System.Windows.Point(x, y));
+      var e = El(x, y);
       for (int i = 0; i < 3 && e != null; i++) {
         var p = Pat<RangeValuePattern>(e, RangeValuePattern.Pattern); var c = e.Current.ControlType;
         if (p != null && !p.Current.IsReadOnly && (c == ControlType.Slider || c == ControlType.ScrollBar)) {
@@ -354,19 +513,44 @@ public static class BsInput {
   }
   static string Open(string s) {                              // программа, файл или сайт; без параметров запуска
     if (!System.Text.RegularExpressions.Regex.IsMatch(s, @"^(https?://\S+|[A-Za-z]:\\[^:]*|[^:/\\]+)$")) throw new Exception("открыть можно сайт (https://…), программу по имени (notepad, chrome) или файл по полному пути");
+    bool web = s.StartsWith("http"); string exe = web ? "" : System.IO.Path.GetFileNameWithoutExtension(s).ToLowerInvariant(); IntPtr front = GetForegroundWindow(); var was = Tops();
     if ((long)ShellExecuteW(IntPtr.Zero, "open", s, null, null, 4) <= 32) throw new Exception("не нашлось: " + s);
-    return "open";
+    IntPtr got = IntPtr.Zero; int t = Environment.TickCount, w;
+    while (got == IntPtr.Zero && (w = Environment.TickCount - t) < 9000) {      // ждём её окно; программа, которая уже была открыта, могла показать своё старое
+      Thread.Sleep(40); GiveBack(front, 0, false); var now = Tops();
+      foreach (var p in now) if (!was.ContainsKey(p.Key)) { got = p.Key; break; }
+      if (got == IntPtr.Zero && w > 1200) foreach (var p in now) if (p.Key != front && was[p.Key] != p.Value && (web ? Browser(p.Key) : Exe(p.Key) == exe)) { got = p.Key; break; }
+      if (got == IntPtr.Zero && w > 3500) foreach (var p in now) if (web ? Browser(p.Key) : Exe(p.Key) == exe) { got = p.Key; break; }
+      if (got != IntPtr.Zero && was.ContainsKey(got) == false) { Thread.Sleep(250); if (!Seen(got)) got = IntPtr.Zero; }      // заставка мелькнула и пропала — ждём настоящее окно
+    }
+    if (got == IntPtr.Zero) return "open";
+    try { System.Diagnostics.Process.GetProcessById((int)Pid(got)).WaitForInputIdle(2000); } catch { }
+    aw = got; window = IntPtr.Zero; target = null; fresh = true; GiveBack(front, 0, false); Behind(GetForegroundWindow()); return "open " + B64(Title(aw));
+  }
+  static string Exe(IntPtr h) { try { return System.Diagnostics.Process.GetProcessById((int)Pid(h)).ProcessName.ToLowerInvariant(); } catch { return ""; } }
+  static bool Browser(IntPtr h) { string c = Class(h); return c == "Chrome_WidgetWin_1" || c.StartsWith("Mozilla"); }
+  static Dictionary<IntPtr, string> Tops() {                  // окна программ на экране, сверху вниз
+    var o = new Dictionary<IntPtr, string>(); EnumWindows((h, l) => { if (Seen(h) && GetAncestor(h, 3) == h && (GetWindowLongW(h, -20) & 0x80) == 0 && Class(h) != "Progman") { string t = Title(h); RC r = Frame(h); if (t != "" && (IsIconic(h) || (r.r - r.l > 120 && r.b - r.t > 80))) o[h] = t; } return true; }, IntPtr.Zero); return o;
+  }
+  static string Work(string name) {                           // взять окно в работу: не поднимаем и фокус не трогаем
+    IntPtr h = ByName(name), front = GetForegroundWindow(); aw = h; window = IntPtr.Zero; target = null; fresh = false;
+    if (IsIconic(h)) ShowWindow(h, 4); GiveBack(front, 0, false); if (h != front && (Chromium(h) || IsIconic(h))) Behind(front); return "window " + B64(Title(h));
+  }
+  static void Reveal() {                                      // закончил: показать сделанное. Человек занят — только мигнём на панели задач, чтобы не закрыть ему работу
+    var h = aw; aw = IntPtr.Zero; fresh = false; if (h == IntPtr.Zero || !IsWindow(h) || h == GetForegroundWindow()) return;
+    if (Idle() > 1500) Raise(h); else { var f = new FL { size = Marshal.SizeOf(typeof(FL)), h = h, flags = 14, count = 3 }; FlashWindowEx(ref f); }
   }
   static IntPtr ByName(string name) {
     var all = new List<string>(); IntPtr found = IntPtr.Zero;
     EnumWindows((h, l) => { var s = new StringBuilder(300); if (IsWindowVisible(h) && GetWindowTextW(h, s, 300) > 0 && Class(h) != "Progman") { all.Add(s.ToString()); if (found == IntPtr.Zero && Same(s.ToString(), name)) found = h; } return true; }, IntPtr.Zero);
+    if (found == IntPtr.Zero) { double top = .7; foreach (var p in Tops()) { double k = Math.Max(Like(p.Value, name), Exe(p.Key) == name.ToLowerInvariant() ? .9 : 0); if (k > top) { top = k; found = p.Key; } } }
     if (found == IntPtr.Zero) throw new Exception("нет такого окна. Открыты: " + string.Join("; ", all.ToArray()));
     return found;
   }
   static string Show(string name) {                           // показать окно по названию поверх остальных; печатает человек по-прежнему в своём
     IntPtr found = ByName(name);
     if (IsIconic(found)) ShowWindow(found, 4);
-    SetWindowPos(found, new IntPtr(-1), 0, 0, 0, 0, 0x13); SetWindowPos(found, new IntPtr(-2), 0, 0, 0, 0, 0x13); window = found; target = null; return "window";
+    SetWindowPos(found, new IntPtr(-1), 0, 0, 0, 0, 0x13); SetWindowPos(found, new IntPtr(-2), 0, 0, 0, 0, 0x13); window = found; target = null; aw = IntPtr.Zero; return "window";
   }
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] static extern IntPtr GetPropW(IntPtr h, string n);
   [DllImport("user32.dll")] static extern bool GetClientRect(IntPtr h, out RC r);
@@ -396,14 +580,17 @@ public static class BsInput {
   static void Aware() { try { SetThreadDpiAwarenessContext(new IntPtr(-4)); } catch { SetProcessDPIAware(); } }
   public static void Init() { Aware(); var t = new Thread(() => { Aware(); Watch(); }); t.IsBackground = true; t.Start(); }
   public static string Run(string line) {
-    IntPtr front = GetForegroundWindow(); string how;
-    try { how = Do(line); } finally { if (line != "r") GiveBack(front, line[0] == 'o' ? 2500 : 150, line[0] == 'o'); }
+    if (line == "v") return View(); if (aw != IntPtr.Zero && !IsWindow(aw)) { aw = window = IntPtr.Zero; target = null; if (line != "r" && line[0] != 'o' && line[0] != 'a' && line[0] != 's') throw new Exception("твоё окно закрылось"); }
+    IntPtr front = GetForegroundWindow(); string how; if (line != "r") Guard(true);
+    try { how = Do(line); } finally { if (line != "r") GiveBack(front, line[0] == 'o' ? 400 : 120, true); Guard(false); }
     return how;
   }
   static string Do(string line) {
     var a = line.Split(' '); Func<int, int> N = i => int.Parse(a[i]);
     switch (a[0]) {
-      case "c": return Click(N(1), N(2), a[3], N(4), S(a[5]));
+      case "c": return Click(a[1] == "-" ? int.MinValue : N(1), a[2] == "-" ? int.MinValue : N(2), a[3], N(4), S(a[5]));
+      case "a": return Work(S(a[1]));
+      case "m": return Many(a[1], N(2), a[3].Split(';'));
       case "g": return Drag(N(1), N(2), N(3), N(4));
       case "w": return Wheel(N(1), N(2), N(3), N(4));
       case "t": return Type(S(a[1]));
@@ -412,7 +599,7 @@ public static class BsInput {
       case "i": return Look(S(a[1]));
       case "s": return Show(S(a[1]));
       case "o": return Open(S(a[1]));
-      case "r": Rest(); target = null; window = IntPtr.Zero; return "";
+      case "r": Rest(); Reveal(); target = null; window = IntPtr.Zero; return "";
     }
     throw new Exception("?");
   }

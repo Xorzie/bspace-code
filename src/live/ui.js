@@ -129,11 +129,10 @@ async function record(stream, op, ended) {
   return me;
 }
 async function screenOn(on) {
-  if (!on) { if (shot) { shot.stop(); shot = null; } $('rec').hidden = true; return; }
+  if (!on) { if (shot) { shot.stop(); shot = null; } return; }
   if (shot) return;
   try {
     shot = await record(await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 10 }, audio: false }), 'frame', () => { screenOn(false); });
-    $('rec').hidden = false;
   } catch (e) { caption('Экран не показывается: разрешите запись экрана в настройках системы', 'err'); send({ op: 'problem', text: 'Экран: ' + e.name }); }
 }
 // Окно игры — отдельно: его видно, даже когда оно закрыто другими окнами
@@ -161,8 +160,15 @@ function md(s) {
   }).join('');
 }
 let ans = null, capTimer = 0;
+// Вся работа на компьютере — одна строка, которая обновляется, а не строка на каждый шаг (27.12)
+let act = null;
+const doing = () => act || (act = { el: row('note', ''), n: 0, text: '' });
+const steps = (n) => `${n} ${n % 10 === 1 && n % 100 !== 11 ? 'действие' : n % 10 > 1 && n % 10 < 5 && (n % 100 < 12 || n % 100 > 14) ? 'действия' : 'действий'}`;
+function drawDoing() { act.el.textContent = act.over ? `Поработал на компьютере: ${steps(act.n)}` : `Работаю на компьютере${act.n ? `: ${steps(act.n)}` : ''}${act.text ? ` · ${act.text.slice(0, 160)}` : ''}`; down(); }
+// Решил, что говорили не с ним, и промолчал: видно, что услышал, и можно ответить одним нажатием
+function missed() { const c = $('cap'); clearTimeout(capTimer); c.className = 'card'; c.innerHTML = 'Подумал, что это не мне. <button class="act" id="force">Ответить</button>'; c.hidden = false; c.dataset.hit = ''; $('force').onclick = () => { c.hidden = true; delete c.dataset.hit; send({ op: 'force' }); hit(); }; capTimer = setTimeout(() => { c.hidden = true; delete c.dataset.hit; hit(); }, 9000); }
 function caption(text, kind = '') {
-  const c = $('cap'); clearTimeout(capTimer);
+  const c = $('cap'); clearTimeout(capTimer); delete c.dataset.hit;
   c.className = `card ${kind}`; c.textContent = text; c.hidden = !text || (open && kind !== 'err');
   if (text && kind !== 'me') capTimer = setTimeout(() => { c.hidden = true; }, 4000 + text.length * 55);
 }
@@ -210,7 +216,10 @@ window.live.on((m) => {
   else if (m.t === 'task') row('note', `Поручил агенту: ${esc(m.title)}`);
   else if (m.t === 'delegated') row('note', `${m.control ? 'Отдал управление второму агенту' : 'Поручил второму агенту'}: ${esc(m.title)}${m.n ? ` · кадров: ${m.n}` : ''}`);
   else if (m.t === 'helper') { if (!open) caption(`${m.title}: ${m.text}`); else row('note', `Второй агент: ${esc(m.text)}`); }
-  else if (m.t === 'acted') row('note', `Действий на компьютере: ${m.n}`);
+  else if (m.t === 'acted') { doing().n = m.n; drawDoing(); }
+  else if (m.t === 'working') { doing().text = m.text; drawDoing(); }
+  else if (m.t === 'worked') { if (act) { act.over = true; drawDoing(); act = null; } }
+  else if (m.t === 'silent') { if (ans && ans.el) ans.el.remove(); ans = null; missed(); }
   else if (m.t === 'control') { document.body.classList.toggle('control', m.on); }
   else if (m.t === 'game') gameOn(m.id);
   else if (m.t === 'played') row('note', 'Играю');
@@ -228,7 +237,7 @@ window.live.on((m) => {
     }
   } else if (m.t === 'limit') toast('Вы говорите уже давно: через минуту отвечу на то, что услышал.');
   else if (m.t === 'toast') toast(m.text);
-  else if (m.t === 'fresh') { $('log').textContent = ''; ans = null; }
+  else if (m.t === 'fresh') { $('log').textContent = ''; ans = act = null; }
   else if (m.t === 'error') {
     if (m.fatal) state = 'error';
     const a = ACTIONS[m.code];

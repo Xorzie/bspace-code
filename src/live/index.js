@@ -15,13 +15,15 @@ const { noPics } = require('./helper');
 const { Input } = require('./input');
 const { Mine, parse } = require('./mine');
 const { Talk } = require('./talk');
+const { Talks } = require('./talks');
 
 const W = 400, H = 620;                       // окно с запасом под панель; пустые места прозрачны и пропускают клики
 const VOICES = ['gemini-lite', 'gemini', 'eleven', 'qwen', 'pc'];      // pc — голос на компьютере, бесплатно
-const DEFAULTS = { voice: true, speaker: 'gemini-lite', sid: 6, speed: 1.05, pause: 5, maxSpeech: 6, keep: 30, terms: [], onlyMe: true, screen: true, model: '', effort: '', expert: true, control: false, mode: 'auto', fast: false, display: 0, x: null, y: null };
+const DEFAULTS = { voice: true, speaker: 'gemini-lite', sid: 6, speed: 1.05, pause: 5, maxSpeech: 6, keep: 30, terms: [], onlyMe: true, screen: true, model: '', effort: '', expert: true, control: true, mode: 'auto', fast: false, display: 0, x: null, y: null };
 const MODES = ['ask', 'edits', 'plan', 'auto'];       // режимы агента, как в IDE: «Авто» — сам, об опасном спросит
 let SITE = '', DL = '', brand = null, changed = () => {}, mainWindow = () => null;
 const CAN_CONTROL = process.platform === 'win32';      // мышь и клавиатура — пока только Windows (input.js)
+let talks = null, last = null;                         // last — последняя задача агенту IDE: продолжаем в том же диалоге, вопросы и ответы — голосом
 let mine = null, gameFrames = null, input = null, control = null, border = null, lastFrame = 0;
 let opts = { ...DEFAULTS }, manifest = null, job = null, win = null, engine = null, talk = null, frames = null, fastUp = null, project = null, phase = 'off', lastError = '';
 
@@ -99,7 +101,7 @@ const pics = (messages) => messages.flatMap(m => (Array.isArray(m.content) ? m.c
 const light = (m) => (Array.isArray(m.content) ? { ...m, content: m.content.map(p => (p.type !== 'image_url' ? p : uploaded.has(sha(p)) ? { type: 'image_ref', sha: sha(p) } : { type: 'image_url', image_url: p.image_url })) } : m);
 async function turn(body, on, signal) {
   const helper = body.role === 'helper', act = CAN_CONTROL && opts.control;
-  const send = async () => site('/api/live/turn', { ...body, messages: body.messages.map(light), model: body.model || opts.model, effort: helper ? body.effort : opts.effort, expert: opts.expert, control: helper ? body.control && act : act, size: act ? actSize() : [], terms: opts.terms.map(t => t.split('=').pop().trim()), project: project ? project.name : '', screen: !!frames, fast: fastUp && !helper ? fastUp.id : '' }, signal);
+  const send = async () => site('/api/live/turn', { ...body, messages: body.messages.map(light), model: body.model || opts.model, effort: helper ? body.effort : opts.effort, expert: opts.expert, control: helper ? body.control && act : act, size: act ? actSize() : [], terms: opts.terms.map(t => t.split('=').pop().trim()), project: project ? project.name : '', screen: !!frames, past: true, fast: fastUp && !helper ? fastUp.id : '' }, signal);
   let r;
   try { r = await send(); } catch (e) {
     if (e.code !== 'live-pics') throw e;                      // сайт забыл картинки (перезапуск, долгая тишина) — отправляем их частями и повторяем
@@ -175,22 +177,36 @@ async function findProject() {
   } catch (e) { project = null; }
 }
 
-// Поручение агенту IDE: новый диалог в проекте, режим — из настроек Live (по умолчанию «Авто»). Итог и вопросы — обратно в разговор
-async function task(title, text, on) {
+// Показать диалог в IDE (27.12, Илья: «думал, он сам перейдёт в IDE»): окно приложения — на виду, но фокус остаётся у человека
+function showIde(sid, chat) {
+  const w = mainWindow();
+  if (!w) return;
+  if (w.isMinimized()) w.restore();
+  if (!w.isFocused()) { w.showInactive(); w.moveTop(); }
+  w.webContents.executeJavaScript(`window.flyGo ? flyGo(${+sid}, ${+chat}) : 0`).catch(() => {});
+}
+// Поручение агенту IDE: режим — из настроек Live (по умолчанию «Авто»). Продолжение — в том же диалоге. Итог и вопросы — обратно в разговор
+async function task(title, text, on, same) {
   await findProject();
   if (!project) throw new Error('в приложении не открыт проект');
-  const { sid } = project, base = `/api/ide/${sid}/ai`;
-  const chat = (await (await site(`${base}/chats`, {})).json()).chat;
-  const id = chat && (chat.id || chat);
-  await site(`${base}/chats/${id}`, { title }).catch(() => {});
+  const { sid } = project, base = `/api/ide/${sid}/ai`, was = same && last && last.sid === sid ? last : null;
+  let id = was && was.chat;
+  if (was && !was.done) { await site(`${base}/job/${was.jid}/queue`, { text }); showIde(sid, id); return `Агент ещё работает над «${was.title}» — передал ему это как дополнение.`; }
+  if (!id) {
+    const chat = (await (await site(`${base}/chats`, {})).json()).chat;
+    id = chat && (chat.id || chat);
+    await site(`${base}/chats/${id}`, { title }).catch(() => {});
+  }
   const { job: jid } = await (await site(`${base}/send`, { text, model: 'auto', mode: opts.mode, root: project.root, chat: id })).json();
   if (!jid) throw new Error('агент не начал работу');
+  const me = last = { sid, chat: id, jid, base: `${base}/job/${jid}`, title, done: false, ask: null };
+  showIde(sid, id);
   (async () => {
     let after = 0, said = '', files = new Set(), fails = 0;
     for (;;) {
       await new Promise(r => setTimeout(r, 1500));
       let d;
-      try { d = await (await site(`${base}/job/${jid}?after=${after}`)).json(); fails = 0; } catch (e) { if (++fails > 20) { on({ text: `[Задача «${title}»: связь с сайтом пропала, итог смотри в IDE]`, title }); return; } continue; }
+      try { d = await (await site(`${base}/job/${jid}?after=${after}`)).json(); fails = 0; } catch (e) { if (++fails > 20) { on({ text: `[Задача «${title}»: связь с сайтом пропала, итог смотри в IDE]`, title }); me.done = true; return; } continue; }
       for (const e of d.events || []) {
         after++;
         if (e.type === 'text' && !e.summary && e.text) said = e.text;
@@ -198,14 +214,32 @@ async function task(title, text, on) {
         else if (e.type === 'error') said = `Ошибка: ${e.text}`;
         else if (e.type === 'confirm' || e.type === 'question') {
           const what = e.type === 'question' ? e.question : (e.args && (e.args.description || e.args.command || e.args.path)) || e.tool;
-          on({ title, text: `[Задача «${title}» ждёт ответа человека: ${String(what).slice(0, 300)}. Скажи ему об этом; кнопки — в окошке Live и в IDE]`,
+          me.ask = { id: e.id, question: e.type === 'question' };
+          on({ title, text: `[Задача «${title}» ждёт ответа человека: ${String(what).slice(0, 300)}${(e.options || []).length ? `. Варианты: ${e.options.map(o => o.label || o).join('; ')}` : ''}. Спроси его вслух и передай ответ через task_reply. Сам за него не решай]`,
             ask: { base: `${base}/job/${jid}`, id: e.id, what: String(what).slice(0, 300), question: e.type === 'question', options: e.options || [] } });
         }
       }
-      if (d.done) { on({ title, done: true, text: `[Задача «${title}» закончена${files.size ? `, изменено файлов: ${files.size}` : ''}]\n${said.slice(0, 1500)}` }); return; }
+      if (d.done) { me.done = true; me.ask = null; on({ title, done: true, text: `[Задача «${title}» закончена${files.size ? `, изменено файлов: ${files.size}` : ''}]\n${said.slice(0, 1500)}` }); return; }
     }
   })();
-  return `Агент начал работу в проекте «${project.name}».`;
+  return `Агент начал работу в проекте «${project.name}», его диалог открыт в IDE.`;
+}
+// Ответ агенту IDE голосом: на его вопрос, на разрешение или просто уточнение, пока он работает
+async function answerTask({ text, approve }) {
+  const t = last;
+  if (!t) return 'Задач агенту IDE в этом разговоре не было: поручи через run_task.';
+  if (t.ask) {
+    const a = t.ask;
+    if (!a.question && typeof approve !== 'boolean') return 'Агент ждёт разрешения: укажи approve — true или false, как сказал человек.';
+    t.ask = null;
+    await site(`${t.base}/${a.question ? 'answer' : 'confirm'}`, a.question ? { id: a.id, answer: text || (approve === false ? 'Нет' : 'Да') } : { id: a.id, approve, feedback: approve ? '' : text });
+    ui({ t: 'asked' });
+    return 'Передано, агент продолжает.';
+  }
+  if (t.done) return 'Агент уже закончил. Продолжить можно через run_task: он откроет тот же диалог.';
+  if (!text) return 'Нечего передать: напиши text.';
+  await site(`${t.base}/queue`, { text });
+  return 'Передано: он прочитает перед следующим действием.';
 }
 
 // --- управление компьютером: координаты снимка → точки монитора, рамка вокруг экрана, пока мышь у агента ---
@@ -227,25 +261,27 @@ function newControl() {
       return mine;
     },
     display: () => { const d = theDisplay(), r = screen.dipToScreenRect(null, d.bounds), [w, h] = actSize(); return { x: r.x, y: r.y, w: r.width, h: r.height, act: { w, h } }; },
+    work: (name) => { place0 = name; islandSay(); }, settle: async () => { const t0 = Date.now(); for (;;) { await new Promise(r => setTimeout(r, 60)); const n = Date.now(), l = frames && frames.list[frames.list.length - 1]; if (n - t0 > 1400 || (n - t0 > 330 && (!l || n - l.from > 260))) return; } },      // ждём, пока экран перестанет меняться
     num: () => (frames ? frames.num() : 0), pointer: (p) => { const d = screen.screenToDipPoint(p), b = theDisplay().bounds; if (border && !border.isDestroyed()) border.webContents.executeJavaScript(`go(${d.x - b.x},${d.y - b.y})`).catch(() => {}); },
     look: () => (frames ? frames.get([], 'act').shots[0] : null),
-    show: (name) => { if (!name) { gameOff(); if (input && input.p) input.run(['r']).catch(() => {}); } ui({ t: 'control', on: !!name }); borderShow(!!name); } });
+    show: (name) => { if (!name) { place0 = ''; gameOff(); if (input && input.p) input.run(['r']).catch(() => {}); } ui({ t: 'control', on: !!name }); borderShow(!!name); } });
 }
 const STOP_KEYS = 'Control+Alt+S';
 
 // Островок: кто сейчас работает мышью и «Стоп». Его можно передвинуть и свернуть в точку — место и вид запоминаются. Фокус не забирает
-const HANDS = { work: 'Live работает своей мышью, ваша свободна', game: 'Live играет в фоне, мышь ваша', real: 'Live играет вашей мышью — двиньте её, и отдаст' };
+const HANDS = { work: 'fly работает своей мышью, ваша свободна', game: 'fly играет в фоне, мышь ваша', real: 'fly играет вашей мышью — двиньте её, и отдаст' };
+let place0 = '';                                            // название окна, в котором он сейчас работает
 let island = null, hands = 'work';
 function islandPlace(w, h) {
   const at = opts.island || {}, d = theDisplay().workArea, cx = at.x == null ? d.x + d.width / 2 : at.x, y = at.y == null ? d.y + 6 : at.y;      // x — середина: сворачивается к ней же
   return { x: Math.round(Math.max(d.x, Math.min(d.x + d.width - w, cx - w / 2))), y: Math.round(Math.max(d.y, Math.min(d.y + d.height - h, y))), width: w, height: h };
 }
-const islandSay = () => { if (island && !island.isDestroyed()) island.webContents.send('live', { t: 'island', text: HANDS[hands], real: hands === 'real', min: !!(opts.island && opts.island.min) }); };
+const islandSay = () => { if (island && !island.isDestroyed()) island.webContents.send('live', { t: 'island', text: hands === 'work' && place0 ? `fly работает в окне «${place0.length > 34 ? place0.slice(0, 33) + '…' : place0}»` : HANDS[hands], real: hands === 'real', min: !!(opts.island && opts.island.min) }); };
 function islandShow(on) {
   if (island) { const w = island; island = null; if (!w.isDestroyed()) w.destroy(); }
   if (!on) { hands = 'work'; return; }
   const w = island = new BrowserWindow({ ...islandPlace(380, 50), frame: false, transparent: true, resizable: false, maximizable: false, minimizable: false, fullscreenable: false, focusable: false, skipTaskbar: true, hasShadow: false, show: false,
-    alwaysOnTop: true, title: 'Live', webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true, contextIsolation: true } });
+    alwaysOnTop: true, title: 'fly', webPreferences: { preload: path.join(__dirname, 'preload.js'), sandbox: true, contextIsolation: true } });
   w.setAlwaysOnTop(true, 'screen-saver');
   w.setContentProtection(true);
   w.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
@@ -330,7 +366,7 @@ function openWindow() {
     cb({ video: list.find(s => s.display_id === want) || list[0] });
   });
   win = new BrowserWindow({ width: W, height: H, ...place(), frame: false, transparent: true, resizable: false, maximizable: false, minimizable: false, fullscreenable: false,
-    skipTaskbar: true, hasShadow: false, show: false, alwaysOnTop: true, title: 'Live', backgroundColor: '#00000000',
+    skipTaskbar: true, hasShadow: false, show: false, alwaysOnTop: true, title: 'fly', backgroundColor: '#00000000',
     webPreferences: { preload: path.join(__dirname, 'preload.js'), session: ses, contextIsolation: true, sandbox: true, backgroundThrottling: false } });
   win.setAlwaysOnTop(true, 'screen-saver');
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
@@ -353,6 +389,7 @@ function startEngine() {
     else if (m.t === 'speech') talk.onSpeech();
     else if (m.t === 'quiet') talk.onQuiet();
     else if (m.t === 'phrase') talk.onPhrase(m);
+    else if (m.t === 'around') talk.onAround(m);
     else if (m.t === 'voice') { writeJson(file('voice.json'), m.own); if (m.how === 'learned') { ui({ t: 'learned' }); changed(); } }      // голос хозяина — только на этом компьютере
     else if (m.t === 'audio') { if (talk) talk.onAudio(m); }
     else if (m.t === 'nothing') talk.onPlayed(m.id);
@@ -368,13 +405,13 @@ async function start() {
   if (!s.installed) throw new Error('not installed');
   if (process.platform === 'darwin' && !(await systemPreferences.askForMediaAccess('microphone'))) throw new Error('microphone');
   phase = 'loading'; lastError = '';
-  const saved = readJson(file('chat.json'), { at: 0, history: [] });
-  lastFrame = saved.frame || 0;                                 // номера кадров продолжаются: старые метки в разговоре остаются верными
+  talks = new Talks(root()); last = null;
+  const saved = talks.begin();                                   // каждое включение — новый разговор (27.12)
+  lastFrame = saved.frame;                                 // номера кадров продолжаются: старые метки в разговоре остаются верными
   frames = opts.screen ? newFrames() : null;
   control = newControl();
-  talk = new Talk({ frames, turn: async (...a) => { await findProject(); return turn(...a); }, task, control, image, ui, opts: () => opts, count: saved.count || 0,
-    history: Date.now() - saved.at < 12 * 3600e3 ? saved.history : [],
-    save: (history, count) => writeJson(file('chat.json'), { at: Date.now(), count, frame: frames ? frames.num() : lastFrame, history: history.map(noPics) }),
+  talk = new Talk({ frames, turn: async (...a) => { await findProject(); return turn(...a); }, task, control, image, ui, opts: () => opts, count: saved.count, answerTask, past: (q) => talks.ask(q),
+    save: (history, count) => talks.save(history.map(noPics), count, frames ? frames.num() : lastFrame),
     engine: { say: (id, text, lang, first) => (opts.speaker !== 'pc' ? cloud.say(id, text, lang) : engine && engine.postMessage({ op: 'say', id, text, lang, first, sid: opts.sid, speed: opts.speed })), hush: () => { cloud.hush(); if (engine) engine.postMessage({ op: 'hush' }); } } });
   openWindow();
   startEngine();
@@ -449,7 +486,8 @@ ipcMain.on('live', (event, m) => {
   else if (m.op === 'send') { if (talk) talk.finish(); }
   else if (m.op === 'type') { if (talk && String(m.text || '').trim()) talk.type(String(m.text).trim().slice(0, 8000)); }
   else if (m.op === 'stop') { if (talk) { if (control && control.holder) talk.halt(); else talk.interrupt(); } }
-  else if (m.op === 'fresh') { if (talk) talk.fresh(); }
+  else if (m.op === 'fresh') { if (talk) { talks.begin(); last = null; talk.fresh(); } }
+  else if (m.op === 'force') { if (talk) talk.force(); }
   else if (m.op === 'set') set(m.o || {});
   else if (m.op === 'close') stop();
   else if (m.op === 'open') { if (/^https:\/\//.test(String(m.url))) shell.openExternal(String(m.url)); }
@@ -467,6 +505,7 @@ function init(o) {
   ({ brand, changed, mainWindow } = o);
   SITE = o.site; DL = o.download;
   opts = { ...DEFAULTS, ...readJson(file('settings.json'), {}) };
+  if (!opts.v) { opts.v = 2; opts.control = true; }            // 27.12 (Илья): управление включено по умолчанию; без согласия сайт его всё равно не даст
   app.on('before-quit', () => { if (phase !== 'off') stop(); });
   screen.on('display-removed', () => { if (win) win.setBounds({ ...place(), width: W, height: H }); });
 }

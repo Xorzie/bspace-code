@@ -93,4 +93,13 @@ class Phrases {
 }
 const lang = (s) => /[а-яё]/i.test(s) ? 'ru' : 'en';
 
-module.exports = { clean, brand, terms, join, toWords, Phrases, lang, bare };
+// «Стоп-стоп-стоп», «стой, не туда», «хватит» — остановиться; «ага», «угу», «а?» поверх ответа — человек слушает, а не перебивает (27.12)
+const STOP = /^(стоп|стой|стойте|остановись|остановитесь|хватит|прекрати|отмена|отмени|подожди|погоди|stop|wait|cancel)$/, SOFT = /^(ага|угу|да|ну|ок|окей|хорошо|понятно|понял|поняла|ясно|так|мм|м|а|и|э|о|у|ой|ух|хм|блин|круто|ладно|yes|yeah|ok|okay|uh|huh|right)$/;
+const small = (words) => words.flatMap(x => bare(x.w || x).split(/[-–—]/)).filter(Boolean);
+const isStop = (words) => { const w = small(words); return w.length <= 7 && (STOP.test(w[0] || '') || (w.length <= 4 && w.some(x => STOP.test(x)))) && !/^(подожди|погоди|wait)$/.test(w.length > 3 ? w[0] : ''); };
+const isSoft = (words) => { const w = small(words); return w.length <= 4 && w.every(x => SOFT.test(x) || (x.length < 3 && !/^(не|no|на|я|ты|он)$/.test(x))); };
+// Просьба что-то сделать на экране: к ней сразу прикладываем кадр, а законченную короткую просьбу не выдерживаем полную паузу
+const DO = /(^|[^\p{L}])(откр|закр|наж|запус|включ|выключ|перей|перекл|найд|напиш|напечат|прокрут|покаж|сверн|разверн|удал|перетащ|выдел|скопир|встав|сохран|зайд|кликн|щ[её]лк|поигра|постав|сдела|убер|добав|исправ|смотри|глянь|open|close|click|press|run|start|type|find|show|scroll|save|go to|switch)/iu;
+const HANGING = /(^|[^\p{L}])(и|а|но|или|в|на|с|к|по|для|из|от|до|у|о|про|чтобы|что|как|если|который|потом|там|вот|это|and|or|to|the|with|for|that|if)[^\p{L}]*$/iu;
+const done = (text, n) => n >= 2 && n <= 16 && /[.?!…]$/.test(text) && !HANGING.test(text) && (/\?$/.test(text) || DO.test(text));
+module.exports = { isStop, isSoft, DO, done, clean, brand, terms, join, toWords, Phrases, lang, bare };

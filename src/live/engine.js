@@ -1,14 +1,13 @@
 // Live-агент: слух и голос. Отдельный процесс (utilityProcess), чтобы окна не подвисали. Всё — на компьютере человека, без сети.
 // Рабочая папка — папка моделей: пути к ним латиницей и короткие (в имени пользователя или приложения бывает кириллица).
 //   → { op: init | audio { at, samples } | ear { onlyMe, own, learn } | say { id, text, lang, sid, speed } | hush }
-//   ← { t: ready | speech | quiet | phrase {…} | voice { own, how } — голос хозяина запомнен | audio { id, samples, rate } | nothing { id } | error }
+//   ← { t: ready | speech | quiet | phrase {…} | around {…} — рядом говорит кто-то другой | voice { own, how } — голос хозяина запомнен | audio { id, samples, rate } | nothing { id } | error }
 'use strict';
 
 const { Ear } = require('./hear');
 const port = process.parentPort;
 const RATE = 16000;
 let s, vad, rec, tts, who, tagger, sayGen = 0, queue = Promise.resolve();
-const voices = [];                        // голоса этого разговора: { v, n }
 const send = (m) => port.postMessage(m);
 
 function init({ enginePath, threads, quiet, ear: e }) {
@@ -35,17 +34,6 @@ function embed(samples) {
   st.inputFinished();
   return who.isReady(st) ? who.compute(st, false) : null;
 }
-function speaker(samples) {
-  if (!who || samples.length < RATE) return voices.length === 1 ? 1 : 0;      // короткое «да» по голосу не узнать
-  const v = embed(samples), len = v && Math.hypot(...v);
-  if (!v) return 0;
-  let best = 0, score = 0.45;
-  voices.forEach((x, i) => { const c = x.v.reduce((n, a, k) => n + a * v[k], 0) / (len * Math.hypot(...x.v)); if (c > score) { score = c; best = i + 1; } });
-  if (!best) { if (voices.length >= 6) return 0; voices.push({ v: Array.from(v), n: 1 }); return voices.length; }
-  const x = voices[best - 1];
-  if (x.n < 50) { x.v = x.v.map((a, k) => (a * x.n + v[k]) / (x.n + 1)); x.n++; }
-  return best;
-}
 
 const SOUNDS = [[/music|singing|song/i, 'Музыка'], [/television|radio/i, 'Видео'], [/noise|engine|typing|knock|tap|vehicle/i, 'Шум']];
 function sound(samples) {
@@ -58,7 +46,7 @@ function sound(samples) {
   return hit ? SOUNDS.find(([r]) => r.test(hit.name))[1] : '';
 }
 
-const ear = new Ear({ out: send, embed, person: speaker, sound,
+const ear = new Ear({ out: send, embed, sound,
   detect: (x) => { vad.acceptWaveform(x); while (!vad.isEmpty()) vad.pop(); return vad.isDetected(); },       // нарезку на фразы делает hear.js: ей важно, чей голос
   words: (x) => { const st = rec.createStream(); st.acceptWaveform({ samples: x, sampleRate: RATE }); rec.decode(st); const r = rec.getResult(st); return (r.text || '').trim() ? { tokens: r.tokens, times: r.timestamps } : { tokens: [] }; } });
 

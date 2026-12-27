@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="ru"><head><meta charset="utf-8"><title>Live</title>
+<html lang="ru"><head><meta charset="utf-8"><title>fly</title>
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' blob:; worker-src blob:; style-src 'unsafe-inline'; img-src data:; media-src blob: mediastream:">
 <style>
 :root { --bg: rgba(16,17,20,.94); --line: rgba(255,255,255,.09); --fg: #ececf0; --dim: #9a9ca5; --a: #5b8cff; font: 14px/1.5 "Segoe UI", system-ui, -apple-system, sans-serif; color: var(--fg); }
@@ -17,8 +17,6 @@ svg { width: 18px; height: 18px; fill: none; stroke: currentColor; stroke-width:
 #bar button { width: 34px; height: 34px; display: grid; place-items: center; border-radius: 10px; color: var(--dim); }
 #bar button:hover { background: rgba(255,255,255,.08); color: var(--fg); }
 #bar button.off { color: #ff8f8f; }
-#rec { position: absolute; right: 24px; top: 22px; width: 9px; height: 9px; border-radius: 50%; background: #ff5a5a; box-shadow: 0 0 0 2px rgba(0,0,0,.45); pointer-events: none; }
-#rec[hidden] { display: none; }
 body.control #orb { filter: drop-shadow(0 0 9px rgba(255,176,72,.95)); }
 /* 25.12 (Илья): подсказка системы вставала под курсором и закрывала кнопки — своя, строкой над ними */
 #tip { position: absolute; right: 2px; top: -9px; max-width: 380px; padding: 3px 9px; font-size: 12px; line-height: 1.4; white-space: nowrap; color: var(--fg); background: var(--bg); border: 1px solid var(--line); border-radius: 8px; pointer-events: none; animation: up .12s; } #tip[hidden] { display: none; }
@@ -56,7 +54,7 @@ pre button { position: absolute; top: 5px; right: 5px; font-size: 11.5px; color:
   <div id="toast" class="card" data-hit hidden></div>
   <div id="ask" class="card" data-hit hidden></div>
   <section id="panel" class="card" data-hit hidden>
-    <div id="head"><span>Live<small id="info"></small></span>
+    <div id="head"><span>б.fly<small id="info"></small></span>
       <button id="b-fresh" title="Новый разговор"><svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg></button>
       <button id="b-hide" title="Свернуть"><svg viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></svg></button></div>
     <div id="log"></div>
@@ -66,13 +64,13 @@ pre button { position: absolute; top: 5px; right: 5px; font-size: 11.5px; color:
   <div id="dock">
     <div id="tip" hidden></div>
     <div id="bar" data-hit>
-      <button id="b-close" data-tip="Выключить Live" aria-label="Выключить Live"><svg viewBox="0 0 24 24"><path d="M12 4v8M7.5 6.8a7 7 0 1 0 9 0"/></svg></button>
+      <button id="b-close" data-tip="Выключить fly" aria-label="Выключить fly"><svg viewBox="0 0 24 24"><path d="M12 4v8M7.5 6.8a7 7 0 1 0 9 0"/></svg></button>
       <button id="b-screen" data-tip="Экран: видит" aria-label="Экран: видит"><svg viewBox="0 0 24 24"><rect x="3" y="4.5" width="18" height="12" rx="2"/><path d="M9 20h6M12 16.5V20"/></svg></button>
       <button id="b-mic" data-tip="Микрофон: включён" aria-label="Микрофон: включён"><svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5.5 11.5a6.5 6.5 0 0 0 13 0M12 18v3"/></svg></button>
       <button id="b-panel" data-tip="Разговор текстом" aria-label="Разговор текстом"><svg viewBox="0 0 24 24"><path d="M4 5.5h16v11H9l-5 4z"/></svg></button>
       <button id="b-send" data-tip="Ответить сейчас, не ждать паузу" aria-label="Ответить сейчас, не ждать паузу"><svg viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></svg></button>
     </div>
-    <canvas id="orb" data-hit width="224" height="224" data-tip="Нажмите — разговор текстом · потяните — переставить" aria-label="Нажмите — разговор текстом · потяните — переставить"></canvas><i id="rec" hidden></i>
+    <canvas id="orb" data-hit width="224" height="224" data-tip="Нажмите — разговор текстом · потяните — переставить" aria-label="Нажмите — разговор текстом · потяните — переставить"></canvas>
   </div>
 </div>
 <script src="ui.js"></script></body></html>
