@@ -18,7 +18,7 @@ const { Talk } = require('./talk');
 const { Talks } = require('./talks');
 
 const W = 400, H = 620;                       // окно с запасом под панель; пустые места прозрачны и пропускают клики
-const VOICES = ['gemini-lite', 'gemini', 'eleven', 'qwen', 'pc'];      // pc — голос на компьютере, бесплатно
+const VOICES = ['gemini-lite', 'gemini', 'inworld', 'eleven', 'qwen', 'pc'];      // pc — голос на компьютере, бесплатно
 const DEFAULTS = { voice: true, speaker: 'gemini-lite', sid: 6, speed: 1.05, pause: 5, maxSpeech: 6, keep: 30, terms: [], onlyMe: true, screen: true, model: '', effort: '', expert: true, control: true, early: true, mode: 'auto', fast: false, display: 0, x: null, y: null };
 const MODES = ['ask', 'edits', 'plan', 'auto'];       // режимы агента, как в IDE: «Авто» — сам, об опасном спросит
 let SITE = '', DL = '', brand = null, changed = () => {}, mainWindow = () => null;
