@@ -39,9 +39,13 @@ function voiced(x) { const f = frames(x), top = Math.max(-100, ...f); return f.f
 
 class Ear {
   // detect(кусок) → слышна ли речь; embed(кусок) → голос вектором или null; words(кусок) → { tokens, times }; out(событие); sound — необязательно
-  constructor(d) { Object.assign(this, { sound: () => '' }, d); this.people = new People(); this.onlyMe = true; this.own = null; this.loud = -60; this.pre = []; this.cur = null; this.heard = false; this.cands = []; this.learning = null; this.at = 0; }
+  constructor(d) { Object.assign(this, { sound: () => '' }, d); this.people = new People(); this.onlyMe = true; this.own = null; this.loud = -60; this.pre = []; this.cur = null; this.heard = false; this.cands = []; this.learning = null; this.at = 0; this.over = false; }
 
-  set({ onlyMe, own, learn }) {
+  // over — агент сейчас говорит вслух. Подавление эха в это время глушит и хозяина, поэтому ждать обычной громкости нельзя (27.12, Илья: «перебил
+  // со второго раза, пришлось повышать голос»): слушаем внимательнее, а от чужих отличаем по голосу. bot — голос самого агента: его отзвук из колонок не должен сойти за хозяина
+  set({ onlyMe, own, learn, over, bot }) {
+    if (bot) this.bot = unit(bot);
+    if (typeof over === 'boolean') this.over = over;
     if (typeof onlyMe === 'boolean') this.onlyMe = onlyMe;
     if (own !== undefined) { this.own = own && Array.isArray(own.v) ? { ...own } : null; this.cands = []; }
     if (learn) { this.learning = { v: null, n: 0, s: 0, db: -100 }; this.own = null; this.cands = []; }
@@ -59,7 +63,7 @@ class Ear {
       this.pre = [];
     } else { this.cur.parts.push(samples); this.cur.len += samples.length; }
     const c = this.cur;
-    if (on && c.len >= ENOUGH && c.len - c.checked >= STEP) this.check();
+    if (on && c.len >= (this.over ? sec(.4) : ENOUGH) && c.len - c.checked >= (this.over ? sec(.2) : STEP)) this.check();
     if (!on) this.close(false);
     else if (c.last >= 0 && c.len - c.last > TAIL) this.close(true);           // хозяин замолчал, а фон говорит дальше
     else if (c.len > MAX) { if (c.last >= 0) { this.phrase(c.len); this.restart(c.len); } else { this.foreign(0, c.len - WINDOW); this.restart(c.len - WINDOW); } }
@@ -81,7 +85,7 @@ class Ear {
 
   // Громкая часть куска: от первого до последнего кусочка, который не больше чем на 8 дБ тише самых громких и на 4 — обычной громкости хозяина
   span(w) {
-    const f = frames(w), top = [...f].sort((x, y) => y - x).slice(0, Math.max(1, f.length / 5 | 0)), min = Math.max(top.reduce((n, x) => n + x, 0) / top.length - 8, this.own ? this.own.db - 4 : -100);
+    const f = frames(w), top = [...f].sort((x, y) => y - x).slice(0, Math.max(1, f.length / 5 | 0)), min = Math.max(top.reduce((n, x) => n + x, 0) / top.length - 8, this.own ? this.own.db - (this.over ? 16 : 4) : -100);
     let a = 0, b = f.length - 1;
     while (a < b && f[a] < min) a++;
     while (b > a && f[b] < min) b--;
@@ -92,11 +96,12 @@ class Ear {
   mine(w) {
     const db = loudness(w);
     if (!this.onlyMe || this.learning) return db > -62;
-    if (!this.own) { this.loud = Math.max(this.loud - .3, db); return db >= this.loud - 12; }       // голос ещё не знаем: слушаем самого громкого
-    const [a, b] = this.span(w), part = w.subarray(a, b), d = loudness(part), near = clamp((d - this.own.db + 8) / 8, -1, 1);
+    if (!this.own) { this.loud = Math.max(this.loud - .3, db); return db >= this.loud - (this.over ? 20 : 12); }       // голос ещё не знаем: слушаем самого громкого
+    const [a, b] = this.span(w), part = w.subarray(a, b), d = loudness(part), near = clamp((d - this.own.db + (this.over ? 18 : 8)) / 8, -1, 1);
     if (part.length < sec(.16)) return false;
     const v = part.length >= sec(.4) ? this.embed(part) : null, like = v ? cos(unit(v), this.own.v) : .3;
     const rest = Math.max(loudness(w.subarray(0, a)), loudness(w.subarray(b)));                      // громкое слово посреди чужой речи — её же, а не ответ
+    if (this.over && part.length >= sec(.35)) return like + .12 * near >= (part.length < sec(.95) ? .5 : .46) && (!v || !this.bot || like > cos(unit(v), this.bot) + .08);
     if (part.length < sec(.95)) return near > .6 && like >= .3 && d - rest >= 9;                                      // короткое «да» по голосу точно не узнать — решает громкость: хозяин ближе всех
     return like + .12 * near >= PASS;
   }
@@ -127,7 +132,7 @@ class Ear {
     let peak = 0;
     for (const v of raw) peak = Math.max(peak, Math.abs(v));
     const x = scaled(raw, clamp(.7 / (peak || 1), 1, 20)), r = this.words(x), said = (r.tokens || []).length > 0;
-    if (said) this.learn(raw);
+    if (said && !this.over) this.learn(raw);              // поверх голоса агента — смесь двух голосов, на ней учиться нельзя
     this.out({ t: 'phrase', at: this.at - (c.len - from) / RATE * 1000, tokens: said ? r.tokens : [], times: said ? r.times : [],
       who: !said ? 0 : this.onlyMe && this.own ? 1 : this.people.who(voiced(raw) >= .9 ? this.embed(raw) : null, voiced(raw), this.own && this.own.v), sound: said ? this.sound(x) : '' });
   }

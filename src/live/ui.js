@@ -39,7 +39,7 @@ gl_FragColor=clamp(c,0.,1.);}`;
     requestAnimationFrame(frame);
     const L = LOOK[muted && state !== 'speaking' && state !== 'thinking' ? 'muted' : state] || LOOK.listening, level = state === 'speaking' ? voiceLevel() : state === 'hearing' ? micLevel : 0;
     const quiet = calm || (state === 'listening' || muted), dt = (now - last) / 1000;
-    if (dt < (calm ? .2 : quiet ? 1 / 24 : 1 / 60) - .003) return;          // в тишине 24 кадра в секунду — почти не тратит батарею
+    if (dt < (calm ? .2 : quiet || document.body.classList.contains('control') ? 1 / 24 : state === 'speaking' || state === 'hearing' ? 1 / 60 : 1 / 30) - .003) return;          // в тишине и за работой 24 кадра в секунду: видеокарта — для программ человека
     last = now;
     const k = Math.min(1, dt * 5), to = (x, y) => x + (y - x) * k;
     cur.a = cur.a.map((x, i) => to(x, L[0][i])); cur.b = cur.b.map((x, i) => to(x, L[1][i])); cur.sp = to(cur.sp, L[2]); cur.w = to(cur.w, L[3]); cur.s = to(cur.s, L[4]);
@@ -72,7 +72,8 @@ function play({ id, samples, rate, more }) {        // more — у этой фр
   playing.push(n);
   n.onended = () => { const i = playing.indexOf(n); if (i >= 0) { playing.splice(i, 1); if (!more) send({ op: 'played', id }); } };
 }
-function shut() { const p = playing; playing = []; tail = 0; p.forEach(n => { try { n.stop(); } catch (e) { /* уже */ } }); volume(1); }
+function shut() { hold(false); const p = playing; playing = []; tail = 0; p.forEach(n => { try { n.stop(); } catch (e) { /* уже */ } }); volume(1); }
+function hold(on) { if (out && (out.state === 'suspended') !== on) (on ? out.suspend() : out.resume()).catch(() => {}); }        // замолчать, не теряя места: часы звука тоже стоят
 function volume(v) { if (out) gain.gain.setTargetAtTime(v, out.currentTime, .05); }
 
 // --- микрофон: 16 кГц кусочками по 64 мс; эхо собственного голоса убирает сам Chromium. Автоусиление выключено (26.12): в паузах оно
@@ -103,7 +104,7 @@ async function startMic() {
 
 // --- экран: десять раз в секунду смотрим уменьшенную копию, снимок делаем, только если что-то поменялось. Всё — в памяти приложения.
 // Меняется без остановки (видео, прокрутка) — четыре снимка в секунду: иначе за полминуты набегут сотни мегабайт ---
-let shot = null, game = null;
+let shot = null, game = null, slow = false;           // slow — агент работает в своём окне и смотрит на него, а не на экран: экран человека снимаем реже
 async function record(stream, op, ended) {
   const v = document.createElement('video'); v.srcObject = stream; v.muted = true; await v.play();
   const cv = document.createElement('canvas'), x = cv.getContext('2d', { alpha: false });
@@ -118,7 +119,8 @@ async function record(stream, op, ended) {
     return true;
   };
   me.timer = setInterval(() => {
-    if (busy || !v.videoWidth || (runs > 10 && performance.now() - at < 240)) return;
+    const gap = performance.now() - at;
+    if (busy || !v.videoWidth || (runs > 10 && gap < 240) || (slow && op === 'frame' && state !== 'hearing' && gap < 900)) return;
     if (!changed()) { runs = 0; return; }
     busy = true; runs++; at = performance.now();
     if (cv.width !== v.videoWidth) { cv.width = v.videoWidth; cv.height = v.videoHeight; } else if (cv.height !== v.videoHeight) cv.height = v.videoHeight;
@@ -192,7 +194,8 @@ const ACTIONS = { plan: ['Пополнить', '/ide'], local: ['Открыть 
 
 window.live.on((m) => {
   if (m.t === 'audio') play(m);
-  else if (m.t === 'hush') volume(m.on ? .18 : 1);
+  else if (m.t === 'hush') { if (!m.on) hold(false); volume(m.on ? .18 : 1); }
+  else if (m.t === 'hold') hold(true);
   else if (m.t === 'shut') { shut(); ans = null; }
   else if (m.t === 'state') { state = m.s; if (m.s === 'thinking') ans = { voice: '', chat: '', el: null }; }
   else if (m.t === 'on') { state = 'listening'; caption('Я здесь. Просто говорите'); startMic(); screenOn(opts.screen); }
@@ -221,6 +224,8 @@ window.live.on((m) => {
   else if (m.t === 'worked') { if (act) { act.over = true; drawDoing(); act = null; } }
   else if (m.t === 'silent') { if (ans && ans.el) ans.el.remove(); ans = null; missed(); }
   else if (m.t === 'control') { document.body.classList.toggle('control', m.on); }
+  else if (m.t === 'slow') slow = m.on;
+  else if (m.t === 'mouse') { px = m.x; py = m.y; hit(); }
   else if (m.t === 'game') gameOn(m.id);
   else if (m.t === 'played') row('note', 'Играю');
   else if (m.t === 'ask-game') askCard('Сыграть за вас?', 'Эта игра слушает только настоящие мышь и клавиатуру. Пока я играю, они у меня; двиньте мышь или нажмите любую клавишу — сразу отдам. В сетевых играх проверьте правила: за автоматическую игру могут заблокировать аккаунт.', { game: true }, [['Играть', true], ['Нет', false]]);

@@ -153,7 +153,7 @@ class Control {
   }
 
   // → { text, shot? }. Действия по порядку; первое неудачное останавливает остальные. После — кадр того, что получилось
-  async act(who, args, { name, scale } = {}) {
+  async act(who, args, { name, scale, gate } = {}) {
     if (!this.allowed()) return { text: 'Человек не разрешал управлять компьютером. Разрешить можно в окне fly: «Управлять компьютером».' };
     if (!this.take(who, name)) return { text: 'Компьютером сейчас управляет другой агент. Второму мышь не дадим, пока первый не закончит.' };
     const run = this.run, list = Array.isArray(args.actions) ? args.actions.slice(0, MAX_ACTIONS) : [];
@@ -161,6 +161,8 @@ class Control {
     const notes = [], un = (b) => (!b || b === '-' ? '' : Buffer.from(b, 'base64').toString('utf8')), alike = (a, b) => { a = a.toLowerCase(); b = b.toLowerCase(); return a.includes(b) || b.includes(a); };
     for (const a of list) {
       if (done && this.cut()) { cut = true; break; }
+      if (gate && !(await gate(a))) { cut = true; break; }        // человек не договорил, а это уже не вернуть (soft.js)
+      if (run !== this.run) break;
       try {
         const l = this.lines(a || {}, scale);
         if (l.p && !this.view) this.pointer(l.p);

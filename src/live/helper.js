@@ -85,6 +85,7 @@ class Helper {
       if (this.job !== job) return {};
       if (err) return { error: err, text: job.last || '' };
       if (raw.trim()) { job.last = raw.trim().slice(0, 1500); this.ui({ t: 'helper', title: job.title, text: job.last.slice(0, 200) }); }
+      if (!calls && !raw.trim()) return { error: 'нейросеть прислала пустой ответ', text: job.last || '' };
       h.push({ role: 'assistant', content: raw, ...(calls ? { tool_calls: calls } : {}) });
       if (!calls) return { text: raw.trim().slice(0, 6000) };                            // ответил словами — это и есть отчёт
       let shots = [], fin = null;

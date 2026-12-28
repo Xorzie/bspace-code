@@ -1,6 +1,6 @@
 // Live-агент: слух и голос. Отдельный процесс (utilityProcess), чтобы окна не подвисали. Всё — на компьютере человека, без сети.
 // Рабочая папка — папка моделей: пути к ним латиницей и короткие (в имени пользователя или приложения бывает кириллица).
-//   → { op: init | audio { at, samples } | ear { onlyMe, own, learn } | say { id, text, lang, sid, speed } | hush }
+//   → { op: init | audio { at, samples } | ear { onlyMe, own, learn, over — агент говорит вслух } | bot { samples, rate } — образец голоса агента | say { id, text, lang, sid, speed } | hush }
 //   ← { t: ready | speech | quiet | phrase {…} | around {…} — рядом говорит кто-то другой | voice { own, how } — голос хозяина запомнен | audio { id, samples, rate } | nothing { id } | error }
 'use strict';
 
@@ -61,6 +61,14 @@ function pace(x, rate, text) {
   return out;
 }
 
+let botOf = null;                         // чей образец голоса уже взяли: у каждого голоса один раз
+function bot(samples, rate, key) {
+  if (botOf === key || samples.length < rate * 1.2) return;
+  const n = Math.min(samples.length / rate, 4) * RATE | 0, x = new Float32Array(n);
+  for (let i = 0; i < n; i++) x[i] = samples[Math.min(samples.length - 1, i * rate / RATE | 0)];
+  const v = embed(x);
+  if (v) { botOf = key; ear.set({ bot: v }); }
+}
 let waiting = 0;                          // сколько фраз в очереди: первая — быстро (её ждут), остальные готовятся, пока она звучит, — качественнее
 function say({ id, text, lang, sid, speed, first }) {
   const gen = sayGen;
@@ -71,6 +79,7 @@ function say({ id, text, lang, sid, speed, first }) {
     try {
       const a = await tts.generateAsync({ text, enableExternalBuffer: false, onProgress: () => (gen === sayGen ? 1 : 0),
         generationConfig: new s.GenerationConfig({ sid: sid || 0, speed: speed || 1.05, numSteps: first ? 5 : waiting > 1 ? 7 : 10, silenceScale: 0.2, extra: { lang } }) });
+      bot(a.samples, a.sampleRate, 'pc' + sid);
       if (gen === sayGen) send({ t: 'audio', id, samples: pace(a.samples, a.sampleRate, text), rate: a.sampleRate });
     } catch (e) { send({ t: 'nothing', id }); }
   });
@@ -81,6 +90,7 @@ port.on('message', ({ data }) => {
     if (data.op === 'init') init(data);
     else if (data.op === 'audio') ear.audio(data);
     else if (data.op === 'ear') ear.set(data);
+    else if (data.op === 'bot') bot(data.samples, data.rate, data.key);
     else if (data.op === 'say') say(data);
     else if (data.op === 'hush') sayGen++;
   } catch (e) { send({ t: 'error', text: String(e.message || e), fatal: data.op === 'init' }); }

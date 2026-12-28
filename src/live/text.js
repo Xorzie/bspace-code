@@ -102,4 +102,4 @@ const isSoft = (words) => { const w = small(words); return w.length <= 4 && w.ev
 const DO = /(^|[^\p{L}])(откр|закр|наж|запус|включ|выключ|перей|перекл|найд|напиш|напечат|прокрут|покаж|сверн|разверн|удал|перетащ|выдел|скопир|встав|сохран|зайд|кликн|щ[её]лк|поигра|постав|сдела|убер|добав|исправ|смотри|глянь|open|close|click|press|run|start|type|find|show|scroll|save|go to|switch)/iu;
 const HANGING = /(^|[^\p{L}])(и|а|но|или|в|на|с|к|по|для|из|от|до|у|о|про|чтобы|что|как|если|который|потом|там|вот|это|and|or|to|the|with|for|that|if)[^\p{L}]*$/iu;
 const done = (text, n) => n >= 2 && n <= 16 && /[.?!…]$/.test(text) && !HANGING.test(text) && (/\?$/.test(text) || DO.test(text));
-module.exports = { isStop, isSoft, DO, done, clean, brand, terms, join, toWords, Phrases, lang, bare };
+module.exports = { isStop, isSoft, DO, HANGING, done, clean, brand, terms, join, toWords, Phrases, lang, bare };

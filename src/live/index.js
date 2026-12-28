@@ -19,7 +19,7 @@ const { Talks } = require('./talks');
 
 const W = 400, H = 620;                       // окно с запасом под панель; пустые места прозрачны и пропускают клики
 const VOICES = ['gemini-lite', 'gemini', 'eleven', 'qwen', 'pc'];      // pc — голос на компьютере, бесплатно
-const DEFAULTS = { voice: true, speaker: 'gemini-lite', sid: 6, speed: 1.05, pause: 5, maxSpeech: 6, keep: 30, terms: [], onlyMe: true, screen: true, model: '', effort: '', expert: true, control: true, mode: 'auto', fast: false, display: 0, x: null, y: null };
+const DEFAULTS = { voice: true, speaker: 'gemini-lite', sid: 6, speed: 1.05, pause: 5, maxSpeech: 6, keep: 30, terms: [], onlyMe: true, screen: true, model: '', effort: '', expert: true, control: true, early: true, mode: 'auto', fast: false, display: 0, x: null, y: null };
 const MODES = ['ask', 'edits', 'plan', 'auto'];       // режимы агента, как в IDE: «Авто» — сам, об опасном спросит
 let SITE = '', DL = '', brand = null, changed = () => {}, mainWindow = () => null;
 const CAN_CONTROL = process.platform === 'win32';      // мышь и клавиатура — пока только Windows (input.js)
@@ -248,7 +248,7 @@ function actSize() { const d = theDisplay(), w = d.size.width * d.scaleFactor, h
 function newControl() {
   input = new Input(root(), (kind) => { if (control && control.holder) control.touched(kind); });
   return new Control({
-    allowed: () => CAN_CONTROL && opts.control && phase === 'on', input: (lines) => input.run(lines), cancel: () => { if (input) input.cancel(); }, mode: (real, own) => { const m = real ? 'real' : own ? 'game' : 'work'; if (m === hands) return; hands = m; islandSay(); if (border && !border.isDestroyed()) border.webContents.executeJavaScript(`flash(${m === 'work'})`).catch(() => {}); }, clip: (a, b, own) => { if (!own) return frames ? frames.clip(a, b) : []; if (!gameFrames) return []; const l = gameFrames.clip(gameFrames.num() - (frames ? frames.num() : b) + a, gameFrames.num()); return l.map((s, i) => ({ ...s, fid: undefined, name: `[окно игры${i < l.length - 1 ? ', по ходу' : ', сейчас'} · ${s.w}×${s.h}]` })); },
+    allowed: () => CAN_CONTROL && opts.control && phase === 'on', input: (lines) => input.run(lines), cancel: () => { if (input) input.cancel(); }, mode: (real, own) => { const m = real ? 'real' : own ? 'game' : 'work'; if (m === hands) return; hands = m; islandSay(); borderWake(4000); if (border && !border.isDestroyed()) border.webContents.executeJavaScript(`flash(${m === 'work'})`).catch(() => {}); }, clip: (a, b, own) => { if (!own) return frames ? frames.clip(a, b) : []; if (!gameFrames) return []; const l = gameFrames.clip(gameFrames.num() - (frames ? frames.num() : b) + a, gameFrames.num()); return l.map((s, i) => ({ ...s, fid: undefined, name: `[окно игры${i < l.length - 1 ? ', по ходу' : ', сейчас'} · ${s.w}×${s.h}]` })); },
     inside: async (name) => {                                 // игра на Java — помощник внутри неё; не вышло — обычным способом
       const l = parse((await input.run(['i ' + Buffer.from(name, 'utf8').toString('base64')]))[0]);
       if (!l || !frames || !Mine.fits(l)) return null;
@@ -261,10 +261,10 @@ function newControl() {
       return mine;
     },
     display: () => { const d = theDisplay(), r = screen.dipToScreenRect(null, d.bounds), [w, h] = actSize(); return { x: r.x, y: r.y, w: r.width, h: r.height, act: { w, h } }; },
-    work: (name) => { place0 = name; islandSay(); }, settle: async () => { const t0 = Date.now(); for (;;) { await new Promise(r => setTimeout(r, 60)); const n = Date.now(), l = frames && frames.list[frames.list.length - 1]; if (n - t0 > 1400 || (n - t0 > 330 && (!l || n - l.from > 260))) return; } },      // ждём, пока экран перестанет меняться
-    num: () => (frames ? frames.num() : 0), pointer: (p) => { const d = screen.screenToDipPoint(p), b = theDisplay().bounds; if (border && !border.isDestroyed()) border.webContents.executeJavaScript(`go(${d.x - b.x},${d.y - b.y})`).catch(() => {}); },
+    work: (name) => { place0 = name; ui({ t: 'slow', on: !!name }); islandSay(); }, settle: async () => { const t0 = Date.now(); for (;;) { await new Promise(r => setTimeout(r, 60)); const n = Date.now(), l = frames && frames.list[frames.list.length - 1]; if (n - t0 > 1400 || (n - t0 > 330 && (!l || n - l.from > 260))) return; } },      // ждём, пока экран перестанет меняться
+    num: () => (frames ? frames.num() : 0), pointer: (p) => { borderWake(2500); const d = screen.screenToDipPoint(p), b = theDisplay().bounds; if (border && !border.isDestroyed()) border.webContents.executeJavaScript(`go(${d.x - b.x},${d.y - b.y})`).catch(() => {}); },
     look: () => (frames ? frames.get([], 'act').shots[0] : null),
-    show: (name) => { if (!name) { place0 = ''; gameOff(); if (input && input.p) input.run(['r']).catch(() => {}); } ui({ t: 'control', on: !!name }); borderShow(!!name); } });
+    show: (name) => { if (!name) { place0 = ''; gameOff(); if (input && input.p) input.run(['r']).catch(() => {}); } ui({ t: 'control', on: !!name }); borderShow(!!name); ui({ t: 'slow', on: false }); } });
 }
 const STOP_KEYS = 'Control+Alt+S';
 
@@ -304,8 +304,17 @@ function borderShow(on) {                    // на снимки экрана �
   b.setAlwaysOnTop(true, 'screen-saver');
   b.setIgnoreMouseEvents(true);
   b.setContentProtection(true);
-  b.once('ready-to-show', () => { if (border === b) b.showInactive(); });
+  b.once('ready-to-show', () => { if (border === b) borderWake(4000); });
   b.loadFile(path.join(__dirname, 'control.html'));
+}
+// Прозрачное окно во весь экран мешает Windows показывать программы напрямую, даже когда в нём пусто. Нужна рамка или курсор агента — показали, дальше прячем
+let borderTimer = null;
+function borderWake(ms) {
+  const b = border;
+  if (!b || b.isDestroyed()) return;
+  if (!b.isVisible()) b.showInactive();
+  clearTimeout(borderTimer);
+  borderTimer = setTimeout(() => { if (border === b && !b.isDestroyed()) b.hide(); }, ms);
 }
 // Картинка с диска для отчёта второго агента: только сами картинки, уменьшенные до 1080p
 async function image(p) {
@@ -327,7 +336,8 @@ class Cloud {
     const ac = this.busy = new AbortController(), part = [this.queue.shift()];
     while (this.queue.length && part.reduce((n, x) => n + x.text.length, 0) + this.queue[0].text.length < 500) part.push(this.queue.shift());
     const { id } = part[part.length - 1], send = (samples, more) => { if (this.busy === ac && talk) talk.onAudio({ t: 'audio', id, samples, rate: 24000, more }); };
-    let got = 0;
+    let got = 0, probe = this.known === opts.speaker ? null : [];      // первые секунды голоса — образцом слуху, чтобы он не принимал его отзвук за хозяина
+    const learn = (x) => { if (!probe) return; probe.push(x); const n = probe.reduce((k, y) => k + y.length, 0); if (n < 24000 * 2) return; const all = new Float32Array(n); probe.reduce((k, y) => { all.set(y, k); return k + y.length; }, 0); probe = null; this.known = opts.speaker; if (engine) engine.postMessage({ op: 'bot', key: opts.speaker, samples: all, rate: 24000 }); };
     try {
       const r = await site('/api/live/say', { text: part.map(x => x.text).join(' '), voice: opts.speaker }, ac.signal), rd = r.body.getReader();
       let rest = Buffer.alloc(0);
@@ -335,7 +345,7 @@ class Cloud {
         const { done, value } = await rd.read();
         if (value) rest = Buffer.concat([rest, Buffer.from(value)]);
         const n = done ? rest.length & ~1 : rest.length >= 14400 ? rest.length & ~1 : 0;                      // куски не короче 0,3 с
-        if (n) { const x = new Float32Array(n / 2); for (let i = 0; i < x.length; i++) x[i] = rest.readInt16LE(i * 2) / 32768; rest = rest.subarray(n); got += n; send(x, true); }
+        if (n) { const x = new Float32Array(n / 2); for (let i = 0; i < x.length; i++) x[i] = rest.readInt16LE(i * 2) / 32768; rest = rest.subarray(n); got += n; learn(x); send(x, true); }
         if (done) break;
       }
       send(new Float32Array(0), false);
@@ -350,6 +360,21 @@ class Cloud {
 const cloud = new Cloud();
 
 // --- окно с кружком ---
+// Окно прозрачное и пропускает мышь, но должно знать, когда курсор над кружком. forward на Windows ставит перехватчик мыши на ВСЮ систему, и
+// каждое движение ждёт главный процесс приложения; пока он готовит снимок, курсор человека дёргается (27.12: «пк сильно лагает»). Поэтому сами
+// смотрим, где курсор, и говорим окну, только когда он в его пределах
+const FORWARD = process.platform === 'darwin' ? { forward: true } : undefined;
+let mouseTimer = null;
+function watchMouse() {
+  clearInterval(mouseTimer);
+  if (FORWARD) return;
+  let was = '';
+  mouseTimer = setInterval(() => {
+    if (!win || win.isDestroyed()) { clearInterval(mouseTimer); return; }
+    const p = screen.getCursorScreenPoint(), b = win.getBounds(), x = p.x - b.x, y = p.y - b.y, now = x >= 0 && y >= 0 && x < b.width && y < b.height ? `${x},${y}` : '';
+    if (now !== was) { was = now; ui({ t: 'mouse', x: now ? x : -1, y: now ? y : -1 }); }
+  }, 40);
+}
 const ui = (e) => { if (win && !win.isDestroyed()) win.webContents.send('live', e); };
 function place() {
   const d = screen.getDisplayNearestPoint(opts.x == null ? screen.getCursorScreenPoint() : { x: opts.x + W, y: opts.y + H }).workArea;
@@ -371,7 +396,8 @@ function openWindow() {
   win.setAlwaysOnTop(true, 'screen-saver');
   win.setVisibleOnAllWorkspaces(true, { visibleOnFullScreen: true });
   win.setContentProtection(true);                             // самого кружка на снимках экрана нет
-  win.setIgnoreMouseEvents(true, { forward: true });
+  win.setIgnoreMouseEvents(true, FORWARD);
+  watchMouse();
   win.webContents.setWindowOpenHandler(() => ({ action: 'deny' }));
   win.webContents.on('will-navigate', (e) => e.preventDefault());
   win.once('ready-to-show', () => win && win.showInactive());
@@ -380,6 +406,7 @@ function openWindow() {
 }
 
 function startEngine() {
+  cloud.known = '';
   const e = utilityProcess.fork(path.join(__dirname, 'engine.js'), [], { cwd: dir(), serviceName: 'bspace-live', stdio: 'ignore' });
   engine = e;
   e.postMessage({ op: 'init', ear: { onlyMe: opts.onlyMe, own: readJson(file('voice.json'), null) }, enginePath: path.join(dir(), 'node_modules', 'sherpa-onnx-node'), threads: Math.max(2, Math.min(4, os.cpus().length >> 1)) });
@@ -412,7 +439,7 @@ async function start() {
   control = newControl();
   talk = new Talk({ frames, turn: async (...a) => { await findProject(); return turn(...a); }, task, control, image, ui, opts: () => opts, count: saved.count, answerTask, past: (q) => talks.ask(q),
     save: (history, count) => talks.save(history.map(noPics), count, frames ? frames.num() : lastFrame),
-    engine: { say: (id, text, lang, first) => (opts.speaker !== 'pc' ? cloud.say(id, text, lang) : engine && engine.postMessage({ op: 'say', id, text, lang, first, sid: opts.sid, speed: opts.speed })), hush: () => { cloud.hush(); if (engine) engine.postMessage({ op: 'hush' }); } } });
+    engine: { say: (id, text, lang, first) => (opts.speaker !== 'pc' ? cloud.say(id, text, lang) : engine && engine.postMessage({ op: 'say', id, text, lang, first, sid: opts.sid, speed: opts.speed })), hush: () => { cloud.hush(); if (engine) engine.postMessage({ op: 'hush' }); }, over: (on) => { if (engine) engine.postMessage({ op: 'ear', over: on }); } } });
   openWindow();
   startEngine();
   fastSync();
@@ -446,7 +473,7 @@ function stop() {
 
 function set(o) {
   const n = (v, a, b, d) => (Number.isFinite(+v) ? Math.min(b, Math.max(a, +v)) : d);
-  for (const k of ['voice', 'screen', 'fast', 'expert', 'control', 'onlyMe']) if (typeof o[k] === 'boolean') opts[k] = o[k];
+  for (const k of ['voice', 'screen', 'fast', 'expert', 'control', 'early', 'onlyMe']) if (typeof o[k] === 'boolean') opts[k] = o[k];
   if (MODES.includes(o.mode)) opts.mode = o.mode;
   if (VOICES.includes(o.speaker)) { opts.speaker = o.speaker; cloud.said = false; }
   if ('pause' in o) opts.pause = n(o.pause, 1, 10, 5);
@@ -480,7 +507,7 @@ ipcMain.on('live', (event, m) => {
   if (m.op === 'audio') { if (engine && phase === 'on') engine.postMessage({ op: 'audio', at: m.at, samples: m.samples }); }
   else if (m.op === 'frame') { if (frames) frames.add(Buffer.from(m.jpeg), Date.now()); }
   else if (m.op === 'game-frame') { if (gameFrames) gameFrames.add(Buffer.from(m.jpeg), Date.now()); }
-  else if (m.op === 'mouse') win.setIgnoreMouseEvents(!m.on, { forward: true });
+  else if (m.op === 'mouse') win.setIgnoreMouseEvents(!m.on, FORWARD);
   else if (m.op === 'ready') ui({ t: 'opts', opts, on: phase === 'on', history: talk ? talk.history.filter(x => typeof x.content === 'string' && x.role !== 'tool' && x.content).slice(-20) : [] });
   else if (m.op === 'played') { if (talk) talk.onPlayed(m.id); }
   else if (m.op === 'send') { if (talk) talk.finish(); }
